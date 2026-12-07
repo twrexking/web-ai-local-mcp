@@ -194,10 +194,20 @@ def _read_visible(target: object) -> bool:
     return not READ_GUARD_ACTIVE or is_within_read_roots(target)
 
 
-def _read_denied(target: Path) -> str | None:
-    """Entry-point check for paths the model supplies. Returns a refusal message, or None when allowed."""
+def _read_denied(target: Path, action: str = "read") -> str | None:
+    """Entry-point check for paths the model supplies. Returns a refusal message, or None when allowed.
+
+    A refusal is written to the activity log with a non-ok status, so the local /activity page does not show a
+    refused read as a successful one (seen on 2026-12-07: an outside read_file was listed as ok, "全文").
+    Callers check before recording their own "ok" event.
+    """
     if not READ_GUARD_ACTIVE or is_within_read_roots(target):
         return None
+    try:
+        record_activity(action, str(target), "已拒絕：不在允許讀取的範圍內", category="read", status="denied",
+                        print_to_terminal=False)
+    except Exception:
+        pass
     return (
         f"安全攔截：這個路徑不在允許讀取的範圍內：{target}。"
         "允許的範圍由使用者在本機設定（LOCAL_MCP_WORKSPACE 與 MCP_READ_ROOTS）。"
@@ -613,6 +623,9 @@ def _list_files_sync(
     max_entries: int = 300,
 ) -> str:
     target = _resolve_path(path)
+    denied = _read_denied(target, "list_files")
+    if denied:
+        return denied
     record_activity(
         "list_files",
         str(target),
@@ -620,9 +633,6 @@ def _list_files_sync(
         category="read",
         print_to_terminal=False,
     )
-    denied = _read_denied(target)
-    if denied:
-        return denied
     if not target.exists():
         return f"错误：路径不存在：{target}"
     if target.is_file():
@@ -732,6 +742,9 @@ def _read_file_sync(
 ) -> str:
     target = _resolve_path(path)
     line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
+    denied = _read_denied(target, "read_file")
+    if denied:
+        return denied
     record_activity(
         "read_file",
         str(target),
@@ -739,9 +752,6 @@ def _read_file_sync(
         category="read",
         print_to_terminal=False,
     )
-    denied = _read_denied(target)
-    if denied:
-        return denied
     if not target.exists():
         return f"错误：文件不存在：{target}"
     if not target.is_file():
@@ -869,7 +879,7 @@ _MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
 def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
     target = _resolve_path(path)
-    denied = _read_denied(target)
+    denied = _read_denied(target, "read_image")
     if denied:
         return [TextContent(type="text", text=denied)]
     if not target.exists():
@@ -998,6 +1008,9 @@ def _search_files_sync(
         return "错误：query 不能为空。"
 
     target = _resolve_path(path)
+    denied = _read_denied(target, "search_files")
+    if denied:
+        return denied
     record_activity(
         "search_files",
         str(target),
@@ -1005,9 +1018,6 @@ def _search_files_sync(
         category="read",
         print_to_terminal=False,
     )
-    denied = _read_denied(target)
-    if denied:
-        return denied
     if not target.exists():
         return f"错误：路径不存在：{target}"
 
@@ -1985,7 +1995,7 @@ def _list_skills_sync(
     limit: int = 25,
 ) -> str:
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
-    denied = _read_denied(proj)
+    denied = _read_denied(proj, "list_skills")
     if denied:
         return denied
     q = query.strip().lower()
@@ -2085,7 +2095,7 @@ def _read_skill_sync(
         candidate = Path(os.path.expanduser(target_key))
         if not candidate.is_absolute():
             candidate = DEFAULT_WORKSPACE / candidate
-        denied = _read_denied(candidate)
+        denied = _read_denied(candidate, "read_skill")
         if denied:
             return denied
         if is_protected_secret_file(candidate):
@@ -2097,7 +2107,7 @@ def _read_skill_sync(
 
     # 2. Match against discovered skills and guides
     scan_proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
-    denied = _read_denied(scan_proj)
+    denied = _read_denied(scan_proj, "read_skill")
     if denied:
         return denied
     skills, guides = discover_all(project_path=scan_proj, include_builtin=True)
@@ -2139,7 +2149,7 @@ async def read_skill(
 
 def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = False) -> str:
     target = _resolve_path(project_path)
-    denied = _read_denied(target)
+    denied = _read_denied(target, "get_recent_handoff")
     if denied:
         return denied
     if not target.exists():
@@ -2247,7 +2257,7 @@ def _list_project_memory_sync(
 ) -> str:
     try:
         target = _resolve_path(project_path)
-        denied = _read_denied(target)
+        denied = _read_denied(target, "list_project_memory")
         if denied:
             return denied
         if not target.exists():
@@ -2322,7 +2332,7 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
         return "错误：memory_id 不能为空。"
     try:
         target = _resolve_path(project_path)
-        denied = _read_denied(target)
+        denied = _read_denied(target, "read_project_memory")
         if denied:
             return denied
         if not target.exists():
@@ -2400,7 +2410,7 @@ def _save_project_memory_sync(
         return "错误：title 和 content 不能为空。"
     try:
         target = _resolve_path(project_path)
-        denied = _read_denied(target)
+        denied = _read_denied(target, "save_project_memory")
         if denied:
             return denied
         if not target.exists():

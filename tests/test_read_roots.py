@@ -303,6 +303,20 @@ def session(lay: Layout, read_only: str | None, roots: str | None, calls: list[t
     return got, log.read_text(encoding="utf-8", errors="replace"), up
 
 
+def activity_events(lay: Layout, skip: int = 0) -> list[dict]:
+    """副本裡的活動紀錄（本機活動頁讀的那份），跳過前 skip 行。"""
+    path = lay.code / "activity.jsonl"
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines()[skip:]:
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
 def leaks(got: dict[str, str], lay: Layout, keys: tuple[str, ...]) -> list[str]:
     return [f"{label} ← {k}" for label, text in got.items() for k in keys if lay.canary[k] in text]
 
@@ -562,8 +576,22 @@ def main() -> int:
 
         # ── 受限：預設（唯讀、沒列任何根）──
         calls = lay.calls(mem_id)
+        seen_before = len(activity_events(lay))
         got, log, up = session(lay, None, None, calls, lay.RESOURCES)
         check(up and "Read allowlist (1 roots)" in log, "受限：服務起得來，啟動時印出生效的根", log[-300:])
+        # 活動紀錄：被入口層拒絕的呼叫不能記成成功（2026-12-07 實連時看到範圍外的 read_file 記成 ok、摘要「全文」）
+        events = activity_events(lay, seen_before)
+        out_real = os.path.realpath(lay.outside)
+        def _outside(ev: dict) -> bool:
+            t = os.path.realpath(str(ev.get("full_target", "")))
+            return t == out_real or t.startswith(out_real + os.sep)
+        ok_outside = [f"{e.get('action')} {e.get('summary')}" for e in events if _outside(e) and e.get("status") == "ok"]
+        denied_outside = [e for e in events if _outside(e) and e.get("status") != "ok"]
+        check(seen_before > 0 and any(e.get("status") == "ok" and not _outside(e) for e in events),
+              "對照組：活動紀錄有在寫（前一輪有紀錄、這一輪範圍內的讀取記成 ok）", f"前一輪 {seen_before} 筆、這一輪 {len(events)} 筆")
+        check(not ok_outside, "活動紀錄：目標在範圍外的呼叫沒有一筆記成 ok", "；".join(ok_outside[:5]))
+        check({e.get("action") for e in denied_outside} >= {"read_file", "list_files", "search_files", "read_image", "get_recent_handoff"},
+              "活動紀錄：被拒絕的呼叫各留一筆不是 ok 的紀錄（帶工具名稱）", str(sorted({str(e.get("action")) for e in denied_outside})))
         check(len(got) == len(calls) + len(lay.RESOURCES), "受限：每個入口都打到了", str(len(got)))
         found = leaks(got, lay, CONTENT + NAMES)
         check(not found, "受限：所有回傳都沒有金絲雀（內容、提交訊息、檔名）", "；".join(found[:6]))
