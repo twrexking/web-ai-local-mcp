@@ -163,6 +163,20 @@ def _is_gui_sudo_enabled() -> bool:
 REQUIRE_CHANGE_SUMMARY = _is_change_summary_enabled()
 ALLOW_GUI_SUDO = _is_gui_sudo_enabled()
 
+
+def _resolve_read_only() -> bool:
+    """Fork addition (2026-12-07): read-only is the default access mode.
+
+    Only an explicit off value (0 / false / no / off) enables the tools that write files, run commands
+    or save memory. Unset, empty and unrecognised values all resolve to read-only (fail closed), so a
+    typo in .env can never widen access. This is the single place that decides the mode: start.sh
+    reads it back from /health instead of re-deriving it."""
+    raw = os.environ.get("MCP_READ_ONLY", "").strip().lower()
+    return raw not in {"0", "false", "no", "off"}
+
+
+READ_ONLY = _resolve_read_only()
+
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for general local work "
     "(coding, documents/PPT generation, local CLI tools, visual inspection, etc.). "
@@ -171,14 +185,20 @@ SERVER_INSTRUCTIONS = (
     "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
     "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
-    "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
-    "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
-    "with `run_command` `for`/`sleep` loops."
+    + (
+        "This bridge is running in READ-ONLY mode: it has no tools to write files, run commands or save "
+        "memory. Never state that you changed anything on the user's machine. Deliver plans, reviews and "
+        "proposed edits as text, written so the user can hand them to a local agent to carry out."
+        if READ_ONLY
+        else "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
+        "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
+        "with `run_command` `for`/`sleep` loops."
+    )
     + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
         "you MUST include a concise summary list at the end of your reply stating every "
         "modified file path and what was changed."
-        if REQUIRE_CHANGE_SUMMARY
+        if REQUIRE_CHANGE_SUMMARY and not READ_ONLY
         else ""
     )
 )
@@ -218,6 +238,17 @@ mcp = MCPServer(
     version="1.6.1",
     instructions=SERVER_INSTRUCTIONS,
 )
+
+
+def _mutating_tool(*, annotations: ToolAnnotations):
+    """Register a tool that writes files, runs commands or saves memory.
+
+    In read-only mode the function is left unregistered: it is absent from the tool list and a call to
+    it fails as an unknown tool. Every tool that is not strictly read-only must use this instead of
+    `mcp.tool`; `_non_read_only_tools()` checks that independently before the server starts."""
+    if READ_ONLY:
+        return lambda fn: fn
+    return mcp.tool(annotations=annotations)
 
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: dict[str, threading.Lock] = {}
@@ -347,7 +378,13 @@ COMMAND_ANNOTATIONS = ToolAnnotations(
 
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "workspace_exists": DEFAULT_WORKSPACE.is_dir()})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
+            "mode": "read-only" if READ_ONLY else "read-write",
+        }
+    )
 
 
 @mcp.custom_route("/activity", methods=["GET"])
@@ -1061,7 +1098,7 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
+@_mutating_tool(annotations=EDIT_ANNOTATIONS)
 async def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
     """Create or overwrite a text file. Automatically creates parent directories."""
     sid, cname = _extract_session_info(ctx)
@@ -1136,7 +1173,7 @@ def _edit_file_sync(
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
+@_mutating_tool(annotations=EDIT_ANNOTATIONS)
 async def edit_file(
     path: str,
     old_text: str,
@@ -1149,7 +1186,7 @@ async def edit_file(
     return await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
 
 
-@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+@_mutating_tool(annotations=COMMAND_ANNOTATIONS)
 async def run_command(
     command: str,
     cwd: str = "",
@@ -1442,7 +1479,7 @@ async def _watch_bg_job(job_id: str) -> None:
         job["done_event"].set()
 
 
-@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+@_mutating_tool(annotations=COMMAND_ANNOTATIONS)
 async def start_background_command(
     command: str,
     cwd: str = "",
@@ -1629,7 +1666,7 @@ async def list_background_jobs() -> str:
     return "\n".join(lines)
 
 
-@mcp.tool(annotations=COMMAND_ANNOTATIONS)
+@_mutating_tool(annotations=COMMAND_ANNOTATIONS)
 async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
     """Stop a running background job started by start_background_command."""
     key = job_id.strip()
@@ -1673,7 +1710,7 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
 
 if ALLOW_GUI_SUDO:
 
-    @mcp.tool(annotations=COMMAND_ANNOTATIONS)
+    @_mutating_tool(annotations=COMMAND_ANNOTATIONS)
     async def run_admin_command(
         command: str,
         reason: str = "",
@@ -2302,7 +2339,7 @@ def _save_project_memory_sync(
     return f"已保存项目记忆：{saved_id}\n路径：{saved_path}\n（换新会话、换账号或换其他网页 AI 后，可通过 list_project_memory 按需检索此记忆）"
 
 
-@mcp.tool(annotations=EDIT_ANNOTATIONS)
+@_mutating_tool(annotations=EDIT_ANNOTATIONS)
 async def save_project_memory(
     title: str,
     content: str,
@@ -2443,6 +2480,14 @@ async def resource_project_memory_index(project_name: str) -> str:
     return await asyncio.to_thread(_build)
 
 
+def _non_read_only_tools() -> list[str]:
+    """Names of registered tools whose annotations do not declare read_only_hint=True."""
+    tools = asyncio.run(mcp.list_tools())
+    return sorted(
+        t.name for t in tools if getattr(getattr(t, "annotations", None), "read_only_hint", None) is not True
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Local Streamable HTTP MCP Server for Gemini Web")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
@@ -2470,10 +2515,29 @@ def main() -> None:
         print(secret)
         return
 
+    if READ_ONLY:
+        # Second layer, independent of which decorators were swapped: refuse to serve if anything that is
+        # not annotated read-only got registered (e.g. a write tool merged from upstream with plain mcp.tool).
+        leaked = _non_read_only_tools()
+        if leaked:
+            print(
+                "[web-ai-local-mcp] Refusing to start: read-only mode is on but these tools are not "
+                f"annotated read-only: {', '.join(leaked)}. Register them with _mutating_tool, or set "
+                "MCP_READ_ONLY=0 to run read-write on purpose.",
+                file=sys.stderr,
+                flush=True,
+            )
+            raise SystemExit(3)
+
     mcp_path = f"/mcp/{secret}"
     masked_secret = f"{secret[:4]}****{secret[-4:]}" if len(secret) >= 8 else "****"
     print(f"[web-ai-local-mcp] Listening on http://{args.host}:{args.port}/mcp/{masked_secret}", flush=True)
     print(f"[web-ai-local-mcp] Default workspace: {DEFAULT_WORKSPACE}", flush=True)
+    print(
+        f"[web-ai-local-mcp] Access mode: {'read-only' if READ_ONLY else 'read-write'}"
+        " (MCP_READ_ONLY; unset or unrecognised = read-only)",
+        flush=True,
+    )
 
     mcp.run(
         transport="streamable-http",

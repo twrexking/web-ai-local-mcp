@@ -210,6 +210,8 @@ if [ "$SERVER_READY" -ne 1 ]; then
   exit 1
 fi
 echo "✅ 本地 MCP 服务已就绪"
+# 存取模式由 server.py 判定（唯一判準），這裡只從 /health 讀回來顯示，不在 shell 另寫一份
+ACCESS_MODE="$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("mode",""))' 2>/dev/null || true)"
 
 # 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2 并豁免回环代理，避免 502/530）
 echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
@@ -246,6 +248,8 @@ echo "======================================================================"
 echo "🎉 连接已成功启动！请把下面这整行网址粘贴到网页 AI 的自定义 MCP："
 echo ""
 echo "  $FULL_MCP_URL"
+echo ""
+echo "🔒 存取模式：${ACCESS_MODE:-unknown}（read-only＝沒有寫檔、跑命令、寫記憶的工具；要開放請在 .env 設 MCP_READ_ONLY=0 後重啟）"
 echo ""
 echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
 echo ""
