@@ -211,7 +211,9 @@ if [ "$SERVER_READY" -ne 1 ]; then
 fi
 echo "✅ 本地 MCP 服务已就绪"
 # 存取模式由 server.py 判定（唯一判準），這裡只從 /health 讀回來顯示，不在 shell 另寫一份
-ACCESS_MODE="$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("mode",""))' 2>/dev/null || true)"
+HEALTH_JSON="$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
+ACCESS_MODE="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("mode",""))' 2>/dev/null || true)"
+READ_ROOTS_N="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("read_roots",""))' 2>/dev/null || true)"
 
 # 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2 并豁免回环代理，避免 502/530）
 echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."
@@ -250,6 +252,7 @@ echo ""
 echo "  $FULL_MCP_URL"
 echo ""
 echo "🔒 存取模式：${ACCESS_MODE:-unknown}（read-only＝沒有寫檔、跑命令、寫記憶的工具；要開放請在 .env 設 MCP_READ_ONLY=0 後重啟）"
+echo "📂 可讀範圍：${READ_ROOTS_N:-unknown} 個根（工作區加上 .env 的 MCP_READ_ROOTS；清單印在 mcp-server.log 開頭）"
 echo ""
 echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
 echo ""

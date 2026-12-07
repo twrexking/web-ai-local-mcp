@@ -433,3 +433,47 @@ def is_protected_write_path(target: Path) -> bool:
             for p in forbidden_prefixes
         )
     return any(resolved == p or resolved.startswith(p + "/") for p in forbidden_prefixes)
+
+
+# ── Fork addition (2026-12-07): read allowlist ─────────────────────────────────────────────────────────────
+# The single place that decides which paths may be read. server.py uses it at the tool entry points (clear
+# refusal message) and read_guard.py uses the same predicate as a process-level choke point.
+def _build_read_roots() -> tuple[tuple[Path, ...] | None, list[str]]:
+    """Allowed roots = LOCAL_MCP_WORKSPACE + MCP_READ_ROOTS (os.pathsep-separated absolute paths; a root may be
+    a directory or a single file). Unset means the workspace only. Only the exact value `*` lifts the limit.
+    Entries that are not absolute are ignored and reported at startup: a typo can only make access narrower."""
+    raw = os.environ.get("MCP_READ_ROOTS", "").strip()
+    if raw == "*":
+        return None, []
+    roots: list[Path] = [Path(os.path.realpath(DEFAULT_WORKSPACE))]
+    ignored: list[str] = []
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        expanded = os.path.expanduser(part)
+        if not os.path.isabs(expanded):
+            ignored.append(part)
+            continue
+        real = Path(os.path.realpath(expanded))
+        if real not in roots:
+            roots.append(real)
+    return tuple(roots), ignored
+
+
+READ_ROOTS, READ_ROOTS_IGNORED = _build_read_roots()
+
+
+def is_within_read_roots(target: object) -> bool:
+    """True when `target`, with every symlink resolved, is one of the allowed roots or lies under one.
+
+    Comparison is on the real path, so `..`, a symlink inside a root that points outside, and a path that
+    merely starts with the same characters as a root are all rejected. Paths that differ from a root only by
+    letter case are rejected too (stricter than the filesystem; never looser)."""
+    if READ_ROOTS is None:
+        return True
+    try:
+        real = Path(os.path.realpath(os.fspath(target)))  # type: ignore[arg-type]
+    except (OSError, TypeError, ValueError):
+        return False
+    return any(real == root or root in real.parents for root in READ_ROOTS)

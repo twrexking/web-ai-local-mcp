@@ -44,7 +44,15 @@ from project_memory import (
     read_memory_content,
     save_memory_entry,
 )
-from safety import DEFAULT_WORKSPACE, is_protected_write_path, validate_command
+import read_guard
+from safety import (
+    DEFAULT_WORKSPACE,
+    READ_ROOTS,
+    READ_ROOTS_IGNORED,
+    is_protected_write_path,
+    is_within_read_roots,
+    validate_command,
+)
 from secrets_guard import get_secret_env, is_protected_secret_file, redact_secrets
 from skills_scanner import (
     SKIP_DIR_NAMES,
@@ -176,6 +184,25 @@ def _resolve_read_only() -> bool:
 
 
 READ_ONLY = _resolve_read_only()
+# Fork addition: the read allowlist is a boundary only in read-only mode. With run_command available any
+# list could be bypassed, so read-write mode does not pretend to enforce it (main() says so at startup).
+READ_GUARD_ACTIVE = READ_ONLY and READ_ROOTS is not None
+
+
+def _read_visible(target: object) -> bool:
+    """Whether a path may even be mentioned to the caller (rule-file indexes and reminders list paths)."""
+    return not READ_GUARD_ACTIVE or is_within_read_roots(target)
+
+
+def _read_denied(target: Path) -> str | None:
+    """Entry-point check for paths the model supplies. Returns a refusal message, or None when allowed."""
+    if not READ_GUARD_ACTIVE or is_within_read_roots(target):
+        return None
+    return (
+        f"安全攔截：這個路徑不在允許讀取的範圍內：{target}。"
+        "允許的範圍由使用者在本機設定（LOCAL_MCP_WORKSPACE 與 MCP_READ_ROOTS）。"
+        "請不要換別的路徑或別的工具重試，直接告訴使用者你需要讀哪個路徑、為什麼。"
+    )
 
 SERVER_INSTRUCTIONS = (
     "You are connected to the user's local Mac MCP bridge for general local work "
@@ -233,7 +260,25 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
     return sid or "default", client_name
 
 
-mcp = MCPServer(
+class _GuardedServer(MCPServer):
+    """Fork addition: every tool, resource and prompt call passes through these three methods (the SDK's
+    request handlers call them by name), so this is the one place that marks "serving a remote request"
+    for read_guard. It covers file work a tool does on the main thread as well as on worker threads."""
+
+    async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+        with read_guard.request_scope():
+            return await super().call_tool(*args, **kwargs)
+
+    async def read_resource(self, *args: Any, **kwargs: Any) -> Any:
+        with read_guard.request_scope():
+            return await super().read_resource(*args, **kwargs)
+
+    async def get_prompt(self, *args: Any, **kwargs: Any) -> Any:
+        with read_guard.request_scope():
+            return await super().get_prompt(*args, **kwargs)
+
+
+mcp = _GuardedServer(
     name="web-ai-local-mcp",
     version="1.6.1",
     instructions=SERVER_INSTRUCTIONS,
@@ -334,6 +379,7 @@ def _build_rule_reminder_if_needed(target: Path) -> str:
 
     rule_paths: list[str] = [str(g.file_path) for g in discover_global_rule_files()]
     rule_paths.extend(str(p) for p in find_project_rule_files(proj_root))
+    rule_paths = [p for p in rule_paths if _read_visible(p)]  # do not point the model at files it cannot read
     hints: list[str] = []
     if rule_paths:
         # Fork: de-duplicate by real path (AGENTS.md is often a symlink to CLAUDE.md; listing both makes the
@@ -395,6 +441,8 @@ async def health_check(_request: Request) -> JSONResponse:
             "status": "ok",
             "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
             "mode": "read-only" if READ_ONLY else "read-write",
+            # Count only: /health is reachable through the tunnel without the secret, so no paths here.
+            "read_roots": len(READ_ROOTS) if READ_GUARD_ACTIVE and READ_ROOTS is not None else "unrestricted",
         }
     )
 
@@ -572,6 +620,9 @@ def _list_files_sync(
         category="read",
         print_to_terminal=False,
     )
+    denied = _read_denied(target)
+    if denied:
+        return denied
     if not target.exists():
         return f"错误：路径不存在：{target}"
     if target.is_file():
@@ -688,6 +739,9 @@ def _read_file_sync(
         category="read",
         print_to_terminal=False,
     )
+    denied = _read_denied(target)
+    if denied:
+        return denied
     if not target.exists():
         return f"错误：文件不存在：{target}"
     if not target.is_file():
@@ -815,6 +869,9 @@ _MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
 def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
     target = _resolve_path(path)
+    denied = _read_denied(target)
+    if denied:
+        return [TextContent(type="text", text=denied)]
     if not target.exists():
         return [TextContent(type="text", text=f"错误：图片文件不存在：{target}")]
     if not target.is_file():
@@ -948,6 +1005,9 @@ def _search_files_sync(
         category="read",
         print_to_terminal=False,
     )
+    denied = _read_denied(target)
+    if denied:
+        return denied
     if not target.exists():
         return f"错误：路径不存在：{target}"
 
@@ -1925,10 +1985,14 @@ def _list_skills_sync(
     limit: int = 25,
 ) -> str:
     proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
+    denied = _read_denied(proj)
+    if denied:
+        return denied
     q = query.strip().lower()
     # Include builtin skills automatically when searching by keyword
     effective_builtin = include_builtin or bool(q)
     skills, guides = discover_all(project_path=proj, include_builtin=effective_builtin)
+    guides = [g for g in guides if _read_visible(g.file_path)]
     total_skills = len(skills)
 
     if q:
@@ -2021,6 +2085,9 @@ def _read_skill_sync(
         candidate = Path(os.path.expanduser(target_key))
         if not candidate.is_absolute():
             candidate = DEFAULT_WORKSPACE / candidate
+        denied = _read_denied(candidate)
+        if denied:
+            return denied
         if is_protected_secret_file(candidate):
             return f"安全拦截：禁止读取隔离密钥文件：{candidate}"
         if candidate.is_file():
@@ -2030,7 +2097,11 @@ def _read_skill_sync(
 
     # 2. Match against discovered skills and guides
     scan_proj = _resolve_path(project_path) if project_path.strip() else DEFAULT_WORKSPACE
+    denied = _read_denied(scan_proj)
+    if denied:
+        return denied
     skills, guides = discover_all(project_path=scan_proj, include_builtin=True)
+    guides = [g for g in guides if _read_visible(g.file_path)]
 
     lowered = target_key.lower()
     exact_skills = [s for s in skills if s.name.lower() == lowered or s.skill_dir.name.lower() == lowered]
@@ -2068,6 +2139,9 @@ async def read_skill(
 
 def _get_recent_handoff_sync(project_path: str = "", include_antigravity: bool = False) -> str:
     target = _resolve_path(project_path)
+    denied = _read_denied(target)
+    if denied:
+        return denied
     if not target.exists():
         return f"错误：路径不存在：{target}"
     parts: list[str] = [f"# 交接上下文摘要（目录：{target}）"]
@@ -2173,6 +2247,9 @@ def _list_project_memory_sync(
 ) -> str:
     try:
         target = _resolve_path(project_path)
+        denied = _read_denied(target)
+        if denied:
+            return denied
         if not target.exists():
             return f"错误：路径不存在：{target}"
         project_root, entries = discover_project_memories(target, include_antigravity=include_antigravity)
@@ -2245,6 +2322,9 @@ def _read_project_memory_sync(memory_id: str, project_path: str = "") -> str:
         return "错误：memory_id 不能为空。"
     try:
         target = _resolve_path(project_path)
+        denied = _read_denied(target)
+        if denied:
+            return denied
         if not target.exists():
             return f"错误：路径不存在：{target}"
         prefer_fast = not cleaned_id.lower().startswith("agy-")
@@ -2320,6 +2400,9 @@ def _save_project_memory_sync(
         return "错误：title 和 content 不能为空。"
     try:
         target = _resolve_path(project_path)
+        denied = _read_denied(target)
+        if denied:
+            return denied
         if not target.exists():
             return f"错误：路径不存在：{target}"
     except OSError as exc:
@@ -2423,7 +2506,7 @@ async def resource_rules_index() -> str:
     """Standard MCP Resource: compact index of discovered global and workspace rule documents."""
     def _build() -> str:
         _, guides = discover_all(project_path=DEFAULT_WORKSPACE, include_builtin=False)
-        safe_guides = [g for g in guides if not is_protected_secret_file(g.file_path)]
+        safe_guides = [g for g in guides if not is_protected_secret_file(g.file_path) and _read_visible(g.file_path)]
         if not safe_guides:
             return "# Local Rules Index\n\n(No global or workspace rule documents found.)"
         lines = [f"# Local Rules Index ({len(safe_guides)} files)\n"]
@@ -2550,6 +2633,26 @@ def main() -> None:
         " (MCP_READ_ONLY; unset or unrecognised = read-only)",
         flush=True,
     )
+    for bad in READ_ROOTS_IGNORED:
+        print(f"[web-ai-local-mcp] MCP_READ_ROOTS entry ignored (not an absolute path): {bad}", flush=True)
+    if READ_GUARD_ACTIVE and READ_ROOTS is not None:
+        print(f"[web-ai-local-mcp] Read allowlist ({len(READ_ROOTS)} roots):", flush=True)
+        home = Path(os.path.realpath(Path.home()))
+        for root in READ_ROOTS:
+            wide = root == home or root in home.parents
+            print(
+                f"[web-ai-local-mcp]   {root}"
+                + ("   <-- WARNING: this covers your whole home directory or more" if wide else ""),
+                flush=True,
+            )
+        read_guard.install(is_within_read_roots, BASE_DIR)
+    elif READ_ROOTS is None:
+        print("[web-ai-local-mcp] Read allowlist: OFF (MCP_READ_ROOTS=*), any readable path is served", flush=True)
+    else:
+        print(
+            "[web-ai-local-mcp] Read allowlist: not enforced in read-write mode (run_command could bypass it)",
+            flush=True,
+        )
 
     mcp.run(
         transport="streamable-http",
