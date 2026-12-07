@@ -315,6 +315,10 @@ def _find_project_root_for_rules(target: Path) -> Path | None:
         if find_project_rule_files(cur) or (cur / ".git").exists():
             return cur
         cur = cur.parent
+    # Fork fix (2026-12-07): when LOCAL_MCP_WORKSPACE points straight at a repo, the workspace itself is the
+    # project root. Upstream excluded it, so the rule/memory reminder never fired in that layout.
+    if cur == DEFAULT_WORKSPACE and (find_project_rule_files(cur) or (cur / ".git").exists()):
+        return cur
     return None
 
 
@@ -332,7 +336,15 @@ def _build_rule_reminder_if_needed(target: Path) -> str:
     rule_paths.extend(str(p) for p in find_project_rule_files(proj_root))
     hints: list[str] = []
     if rule_paths:
-        unique_paths = list(dict.fromkeys(rule_paths))
+        # Fork: de-duplicate by real path (AGENTS.md is often a symlink to CLAUDE.md; listing both makes the
+        # model read the same file twice).
+        seen_real: set[str] = set()
+        unique_paths = []
+        for rp in rule_paths:
+            real = os.path.realpath(rp)
+            if real not in seen_real:
+                seen_real.add(real)
+                unique_paths.append(rp)
         hints.append(
             "[规则提醒：检测到全局/项目规范文档，修改代码前请先用 read_file 阅读："
             + ", ".join(unique_paths)

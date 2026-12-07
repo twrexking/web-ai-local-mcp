@@ -33,10 +33,23 @@
 上游新增會改東西的工具時，註冊要用 `@_mutating_tool(annotations=...)`，不要用 `@mcp.tool`。
 忘了換也不會漏：唯讀模式起服務前會列出所有工具，只要有一個沒標 `read_only_hint=True` 就拒絕啟動（結束碼 3，訊息點名是哪個）。看到那個訊息就是該換註冊方式的時候。
 
+## 工作區直接指到一個 repo 時也會提醒讀規則（2026-12-07）
+
+上游的設計是 `LOCAL_MCP_WORKSPACE` 指到放很多專案的母目錄，所以判「哪個是專案根」時把工作區自己排除在外。
+把它直接指到單一 repo（例如 `LOCAL_MCP_WORKSPACE=/Users/<你>/git/myharness`）時，讀檔永遠不會帶「請先讀 AGENTS.md／CLAUDE.md」與記憶的提醒，也沒有任何訊號。
+
+fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。工作區是母目錄時行為不變；工作區既不是 repo 也沒有規則檔時照舊不提醒。
+另外，規則檔是 symlink 指到同一份時（`AGENTS.md` → `CLAUDE.md`）提醒只列一次。
+
+提醒只是一句話，模型讀不讀由它決定。`CLAUDE.md` 裡用 `@路徑` 引入的其他檔不會自動展開，要模型自己再去讀。
+
+測試 `tests/test_rule_reminder.py`（改之前的版本 6 格過 3 格）。
+
 ### 測試
 
 ```bash
 .venv/bin/python tests/test_read_only.py
+.venv/bin/python tests/test_rule_reminder.py
 ```
 
 會在暫存副本上起真的服務、用 MCP 用戶端連進去試寫檔與跑命令，不碰這裡的密鑰與設定。
