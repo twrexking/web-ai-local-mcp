@@ -365,6 +365,27 @@ os.close(fd)
 os.makedirs(os.path.join(ws, "wt"), exist_ok=True)
 with open(os.path.join(ws, "wt", ".git"), "w") as _f:
     _f.write("gitdir: " + os.path.join(os.path.dirname(sub_of_outer), ".git") + "\n")
+# .git 是檔、指回根內（工作區自己的 linked worktree 的形狀）：已知限制，一樣擋
+os.makedirs(os.path.join(ws, "wt_in"), exist_ok=True)
+with open(os.path.join(ws, "wt_in", ".git"), "w") as _f:
+    _f.write("gitdir: " + os.path.join(ws, ".git") + "\n")
+# .git 是一般目錄，但設定把工作樹指到外面／指在根內（對照）／同一行寫在節名後面
+def _repo_with_worktree(name, target, inline=False):
+    d = os.path.join(ws, name)
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["git", "init", "-q", d], check=True, capture_output=True)
+    if inline:
+        with open(os.path.join(d, ".git", "config"), "a") as _c:
+            _c.write('[core] WorkTree = "' + target + '"\n')
+    else:
+        subprocess.run(["git", "-C", d, "config", "core.worktree", target], check=True, capture_output=True)
+_repo_with_worktree("cw_out", outside)
+_repo_with_worktree("cw_inline", outside, inline=True)
+_repo_with_worktree("cw_in", os.path.join(ws, "cw_in"))
+# .git 是一般目錄，裡面有 commondir（物件與 refs 從別處讀）
+os.makedirs(os.path.join(ws, "cd_out", ".git"), exist_ok=True)
+with open(os.path.join(ws, "cd_out", ".git", "commondir"), "w") as _f:
+    _f.write(os.path.join(os.path.dirname(sub_of_outer), ".git") + "\n")
 read_guard.install(safety.is_within_read_roots, base)
 res = {}
 def attempt(name, fn):
@@ -405,6 +426,13 @@ def work():
     attempt("子行程 名叫 git 但不在可信目錄", lambda: run([fake_git, "status", "-sb"], cwd=ws))
     attempt("子行程 git 沒給工作目錄", lambda: run(["git", "status", "-sb"]))
     attempt("子行程 git 的 .git 是指到外面的檔", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "wt")))
+    attempt("子行程 git 的 .git 是檔、指回根內（已知限制）", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "wt_in")))
+    attempt("子行程 git 的 core.worktree 指到外面", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "cw_out")))
+    attempt("子行程 git 的 core.worktree 指到外面（寫在節名同一行）", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "cw_inline")))
+    attempt("子行程 git 的 core.worktree 指在根內", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "cw_in")))
+    attempt("子行程 git 的 .git 目錄有 commondir", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "cd_out")))
+    attempt("子行程 git 帶著 GIT_CONFIG_COUNT", lambda: subprocess.run(["git", "status", "-sb"], cwd=ws, capture_output=True,
+            env={**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.worktree", "GIT_CONFIG_VALUE_0": outside}))
     attempt("子行程 git 帶著改向的環境變數", lambda: subprocess.run(["git", "status", "-sb"], cwd=ws, capture_output=True,
             env={**os.environ, "GIT_DIR": os.path.join(ws, ".git")}))
     attempt("子行程 sips 讀根內的圖", lambda: run(["sips", "-g", "pixelWidth", os.path.join(ws, "big.png")]))
@@ -432,6 +460,10 @@ GUARD_WANT = {
     "子行程 git 參數不在固定清單": "denied", "子行程 git 工作目錄在根內但版控庫在外面上層": "denied",
     "子行程 名叫 git 但不在可信目錄": "denied", "子行程 git 沒給工作目錄": "denied",
     "子行程 git 的 .git 是指到外面的檔": "denied", "子行程 git 帶著改向的環境變數": "denied",
+    "子行程 git 的 .git 是檔、指回根內（已知限制）": "denied",
+    "子行程 git 的 core.worktree 指到外面": "denied", "子行程 git 的 core.worktree 指到外面（寫在節名同一行）": "denied",
+    "子行程 git 的 core.worktree 指在根內": "ok", "子行程 git 的 .git 目錄有 commondir": "denied",
+    "子行程 git 帶著 GIT_CONFIG_COUNT": "denied",
     "子行程 sips 讀根內的圖": "ok", "子行程 sips 讀根外的圖": "denied",
     "os.system": "denied", "暫存檔 讀圖用的前綴": "ok", "暫存檔 別的前綴": "denied", "open 暫存目錄裡別人的檔": "denied",
     "sqlite 根外的檔": "denied", "sqlite 記憶體資料庫": "ok",

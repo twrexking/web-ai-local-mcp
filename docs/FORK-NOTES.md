@@ -69,13 +69,17 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 
 - **有些 skill 列不出來**：`~/.claude/skills` 裡指到別處的（不在工作區裡的那幾個）會消失。要用就把它實際所在的目錄加進 `MCP_READ_ROOTS`。
 - **規則提醒只列讀得到的檔**：不在範圍內的規則檔不會出現在提醒與索引裡。
+- **工作區是 linked worktree 或 submodule 時，交接工具不印 git 資訊**：這種目錄的 `.git` 是一個檔，指到別處的版控庫。現在不分指到哪裡一律不跑 git（指回範圍內的也是），log 會寫 `git repository … is not inside the allowlist`，工具的回覆裡只是少了 git 那一段。工作區用一般的 clone 就不會遇到。
+- **版控庫的設定把 git 帶到別處時也不跑 git**：`.git` 裡有 `commondir`，或 `.git/config`、`.git/config.worktree` 裡的 `core.worktree` 指到範圍外（2026-12-07 第二輪審查補的）。
+- **家目錄第一層的規則檔（`~/CLAUDE.md`、`~/AGENTS.md` 這類）列為根之後讀得到，但規則索引與規則提醒不會列它**：索引是靠列家目錄找這些檔的，而家目錄本身不在範圍內。`~/.claude/CLAUDE.md` 這種固定位置的不受影響。要讓它出現在索引裡就把它寫進 `LOCAL_MCP_RULE_FILES`。
+- **路徑的寫法跟根不一樣時會被拒**：大小寫不同，或中文以外帶重音的字用了另一種 Unicode 組合方式（NFC／NFD），即使檔案系統認得是同一個檔也會回「不在允許讀取的範圍內」。只會變嚴。
 - **改了工具呼叫 git 的方式**：不在那兩條固定命令裡就會被擋，log 會寫 `git arguments not in the fixed list`。要改 `read_guard.py` 的 `_GIT_ARGV`。
 
 ### 沒有管到的
 
 - 只在唯讀模式有效。可寫模式有 `run_command`，任何清單都繞得過，所以可寫模式不啟用，啟動時會講明。
 - 看得到「存不存在、多大、連結指到哪」：工作區裡若有 symlink 指到外面，列目錄時看得到名字與目標的大小。內容讀不到。
-- 不防本機上已經能寫檔的人（硬連結、把版控庫的設定指到別處）。
+- 不防本機上已經能寫檔的人（硬連結、把版控庫的設定指到別處）。版控庫這一項擋了兩種最直接的（`commondir`、寫在版控庫自己設定檔裡的 `core.worktree`），其餘沒擋：借用別處的物件（alternates）、設定檔再引入別的設定檔、`core.fsmonitor` 指定的程式。
 - Windows 沒測。
 
 ### 從上游合併之後

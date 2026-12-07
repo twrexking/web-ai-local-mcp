@@ -28,14 +28,16 @@ Changing how the tools call git therefore fails closed and shows up in mcp-serve
 
 Not covered (documented in docs/FORK-NOTES.md): `os.stat`, `os.readlink` and `Path.resolve()` have no audit
 events, so the existence, size and link target of a path can still be observed. A repository whose own .git
-directory points elsewhere (alternates, includes, fsmonitor) needs local write access to set up and is out of
-scope.
+directory points elsewhere needs local write access to set up; the two cheap cases are refused anyway
+(`commondir`, and `core.worktree` written in .git/config or .git/config.worktree, see _git_reads_elsewhere),
+the rest (alternates, config includes, fsmonitor) is out of scope.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
 import os
+import re
 import sys
 import sysconfig
 import tempfile
@@ -74,7 +76,13 @@ _GIT_ENV_REDIRECTS = {
     "GIT_NAMESPACE",
     "GIT_CONFIG_GLOBAL",
     "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
 }
+# Any `worktree =` in the repository's own config, wherever it sits on the line (`[core] worktree = x` is legal).
+# `worktreeConfig = true` does not match.
+_GIT_WORKTREE_KEY = re.compile(r"\bworktree[ \t]*=[ \t]*(.*)$", re.IGNORECASE)
 _SPAWN_EVENTS = {"os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.startfile", "pty.spawn"}
 _MAX_LOGGED = 200
 
@@ -108,6 +116,35 @@ def _repo_dir_for(cwd: str) -> tuple[str | None, bool]:
         if parent == cur:
             return None, False
         cur = parent
+
+
+def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str | None:
+    """For a .git that is a real directory: does it send git to read somewhere outside the allowlist?
+
+    Returns a short reason, or None. Found in the second review round: a plain .git directory with `commondir`
+    (objects and refs come from another repository) or `core.worktree` (status lists another directory) passed
+    the "is .git inside the allowlist" check and printed the other place's commit subjects / file names.
+    Anything that cannot be read is treated as "yes" (fail closed).
+    """
+    if os.path.lexists(os.path.join(git_dir, "commondir")):
+        return "has a commondir"
+    for name in ("config", "config.worktree"):
+        cfg = os.path.join(git_dir, name)
+        if not os.path.lexists(cfg):
+            continue
+        try:
+            with open(cfg, "rb") as fh:
+                text = fh.read(1 << 20).decode("utf-8", "replace")
+        except OSError:
+            return f"{name} cannot be read"
+        for line in text.splitlines():
+            found = _GIT_WORKTREE_KEY.search(line)
+            if found:
+                value = found.group(1).strip().strip('"')
+                target = os.path.realpath(os.path.join(git_dir, os.path.expanduser(value)))
+                if not is_allowed(target):
+                    return "core.worktree points outside the allowlist"
+    return None
 
 
 def install(is_allowed: Callable[[str], bool], base_dir: Path) -> None:
@@ -217,8 +254,12 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path) -> None:
             # git walks up to the first .git it finds; that repository's untracked names and commit subjects
             # would be printed, so it has to be inside the allowlist as well. A .git that is a file (worktree,
             # submodule) or a symlink points at a repository somewhere else and is refused outright.
-            if not plain or not is_allowed(repo_dir) or not is_allowed(os.path.realpath(os.path.join(repo_dir, ".git"))):
+            git_dir = os.path.realpath(os.path.join(repo_dir, ".git"))
+            if not plain or not is_allowed(repo_dir) or not is_allowed(git_dir):
                 deny("subprocess.Popen", f"git repository {repo_dir} is not inside the allowlist")
+            elsewhere = _git_reads_elsewhere(git_dir, is_allowed)
+            if elsewhere:
+                deny("subprocess.Popen", f"git repository {repo_dir} {elsewhere}")
 
     def hook(event: str, args: tuple) -> None:
         if event == "open":
