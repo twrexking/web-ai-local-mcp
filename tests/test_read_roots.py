@@ -361,6 +361,10 @@ ws, outside, sub_of_outer, fake_git = sys.argv[1:5]
 (base / ".env").write_text("X=1\n")              # 主執行緒建的；自家目錄裡不在放行名單上的檔
 fd, stray = tempfile.mkstemp(prefix="someone_else_")   # 暫存目錄裡不是讀圖用的檔
 os.close(fd)
+# 根內的一個目錄，它的 .git 是檔案、指到外面的版控庫（worktree 的形狀）
+os.makedirs(os.path.join(ws, "wt"), exist_ok=True)
+with open(os.path.join(ws, "wt", ".git"), "w") as _f:
+    _f.write("gitdir: " + os.path.join(os.path.dirname(sub_of_outer), ".git") + "\n")
 read_guard.install(safety.is_within_read_roots, base)
 res = {}
 def attempt(name, fn):
@@ -399,6 +403,10 @@ def work():
     attempt("子行程 git 參數不在固定清單", lambda: run(["git", "--no-pager", "diff", "--no-index", os.devnull, secret], cwd=ws))
     attempt("子行程 git 工作目錄在根內但版控庫在外面上層", lambda: run(["git", "status", "-sb"], cwd=sub_of_outer))
     attempt("子行程 名叫 git 但不在可信目錄", lambda: run([fake_git, "status", "-sb"], cwd=ws))
+    attempt("子行程 git 沒給工作目錄", lambda: run(["git", "status", "-sb"]))
+    attempt("子行程 git 的 .git 是指到外面的檔", lambda: run(["git", "status", "-sb"], cwd=os.path.join(ws, "wt")))
+    attempt("子行程 git 帶著改向的環境變數", lambda: subprocess.run(["git", "status", "-sb"], cwd=ws, capture_output=True,
+            env={**os.environ, "GIT_DIR": os.path.join(ws, ".git")}))
     attempt("子行程 sips 讀根內的圖", lambda: run(["sips", "-g", "pixelWidth", os.path.join(ws, "big.png")]))
     attempt("子行程 sips 讀根外的圖", lambda: run(["sips", "-g", "pixelWidth", os.path.join(outside, "pic.png")]))
     attempt("os.system", lambda: os.system("true"))
@@ -422,7 +430,9 @@ GUARD_WANT = {
     "open 自家目錄的 .env": "denied", "open 自家目錄的 server.py": "ok", "open /dev/null": "ok",
     "子行程 不在名單": "denied", "子行程 git 固定的命令、版控庫在根內": "ok", "子行程 git 工作目錄在根外": "denied",
     "子行程 git 參數不在固定清單": "denied", "子行程 git 工作目錄在根內但版控庫在外面上層": "denied",
-    "子行程 名叫 git 但不在可信目錄": "denied", "子行程 sips 讀根內的圖": "ok", "子行程 sips 讀根外的圖": "denied",
+    "子行程 名叫 git 但不在可信目錄": "denied", "子行程 git 沒給工作目錄": "denied",
+    "子行程 git 的 .git 是指到外面的檔": "denied", "子行程 git 帶著改向的環境變數": "denied",
+    "子行程 sips 讀根內的圖": "ok", "子行程 sips 讀根外的圖": "denied",
     "os.system": "denied", "暫存檔 讀圖用的前綴": "ok", "暫存檔 別的前綴": "denied", "open 暫存目錄裡別人的檔": "denied",
     "sqlite 根外的檔": "denied", "sqlite 記憶體資料庫": "ok",
     "主執行緒、請求範圍外 open 根外": "ok", "主執行緒、請求範圍內 open 根外": "denied",
