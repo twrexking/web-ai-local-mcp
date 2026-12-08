@@ -147,8 +147,13 @@ def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str
     return None
 
 
-def install(is_allowed: Callable[[str], bool], base_dir: Path) -> None:
+def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tuple[str, ...] | None = None) -> None:
     """Install the audit hook. `is_allowed(real_path)` is the allowlist predicate (safety.is_within_read_roots).
+
+    `restart_argv` is the exact command line the server was started with (executable first). When given, an
+    `os.exec*` of exactly that command line from outside a request scope is let through: that is the local
+    /activity page's hot restart, which re-executes the server from a timer thread. Any other exec, and the
+    same exec from inside a request, stays refused.
 
     Must be called from the main thread. Audit hooks cannot be removed, so this is done once, only when the
     server is about to serve in read-only mode with a restricted allowlist.
@@ -157,6 +162,7 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path) -> None:
     if _installed:
         return
     main_ident = threading.main_thread().ident
+    wanted_restart = tuple(restart_argv) if restart_argv else None
     base = Path(os.path.realpath(base_dir))
     tmp_root = Path(os.path.realpath(tempfile.gettempdir()))
     runtime: list[Path] = []
@@ -298,6 +304,14 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path) -> None:
         elif event in _SPAWN_EVENTS:
             if not enforced():
                 return
+            if event == "os.exec" and wanted_restart is not None and not _IN_REQUEST.get():
+                try:
+                    launched = (os.fsdecode(args[0]),) + tuple(os.fsdecode(a) for a in args[1])
+                except (IndexError, TypeError, ValueError):
+                    launched = ()
+                # args[0] is the path that gets executed, args[1] the argv it is given: both must match.
+                if launched == (wanted_restart[0],) + wanted_restart:
+                    return
             deny(event, "process launch")
 
     sys.addaudithook(hook)

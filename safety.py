@@ -438,14 +438,18 @@ def is_protected_write_path(target: Path) -> bool:
 # ── Fork addition (2026-12-07): read allowlist ─────────────────────────────────────────────────────────────
 # The single place that decides which paths may be read. server.py uses it at the tool entry points (clear
 # refusal message) and read_guard.py uses the same predicate as a process-level choke point.
-def _build_read_roots() -> tuple[tuple[Path, ...] | None, list[str]]:
+def _build_read_roots(env: "os._Environ[str] | dict[str, str] | None" = None,
+                      workspace: Path | None = None) -> tuple[tuple[Path, ...] | None, list[str]]:
     """Allowed roots = LOCAL_MCP_WORKSPACE + MCP_READ_ROOTS (os.pathsep-separated absolute paths; a root may be
     a directory or a single file). Unset means the workspace only. Only the exact value `*` lifts the limit.
-    Entries that are not absolute are ignored and reported at startup: a typo can only make access narrower."""
-    raw = os.environ.get("MCP_READ_ROOTS", "").strip()
+    Entries that are not absolute are ignored and reported at startup: a typo can only make access narrower.
+
+    `env` and `workspace` default to this process's own; fork_layer passes others to preview what a hot
+    restart with a changed .env would allow, so the preview and the real thing are the same code."""
+    raw = (os.environ if env is None else env).get("MCP_READ_ROOTS", "").strip()
     if raw == "*":
         return None, []
-    roots: list[Path] = [Path(os.path.realpath(DEFAULT_WORKSPACE))]
+    roots: list[Path] = [Path(os.path.realpath(DEFAULT_WORKSPACE if workspace is None else workspace))]
     ignored: list[str] = []
     for part in raw.split(os.pathsep):
         part = part.strip()

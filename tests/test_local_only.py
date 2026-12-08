@@ -13,7 +13,7 @@ is_local_only_request()。上游 v1.7.7 起其中兩條會寫檔（/activity/rol
      每個訊號單獨一格、其餘都維持乾淨：真的經隧道來的請求會同時帶好幾個訊號，一起測的話判準少掉一項也看不出來。
      每條路由先打一次乾淨的本機請求當對照組（不是 403），否則「全都 403」分不出是擋對了還是路根本不通。
   2. 可寫模式的熱重啟真的會換一個行程實例（上游功能，確認合併沒有弄壞）。
-  3. 唯讀模式：/activity/rollback 一律拒絕、/activity/restart 明講不支援而且服務沒有被重啟。
+  3. 唯讀模式：/activity/rollback 一律拒絕。（/activity/restart 在唯讀模式下的行為在 test_hot_reload.py。）
   4. 唯讀模式不執行 LOCAL_MCP_VISION_CMD（用會留下檔案的假命令當金絲雀；可寫模式同一個設定會留下檔案當對照組）。
 
 驗不到的：
@@ -188,15 +188,7 @@ def read_only_routes(code: Path, ws: Path) -> None:
             statuses.append((status, "read_only" in text))
     check(all(s == (403, True) for s in statuses) and victim.read_text(encoding="utf-8") == "keep\n",
           "唯讀：/activity/rollback 對任何編號都拒絕（403、講明是唯讀），工作區的檔沒被動到", str(statuses))
-    before = info.get("boot_id")
-    status, text = request(port, "POST", "/activity/restart", clean_post_headers(port), "{}")
-    time.sleep(1.5)
-    after = health(port)
-    check(status == 400 and "start.sh" in text and proc.poll() is None and after.get("boot_id") == before
-          and after.get("mode") == "read-only",
-          "唯讀：/activity/restart 明講不支援並指向 start.sh，服務沒有被重啟、仍是唯讀", f"{status} {text[:100]} {before}→{after.get('boot_id')}")
-    log = stop(proc, code, port)
-    check("os.execv" not in log, "唯讀：服務紀錄裡沒有重啟失敗的訊息（請求在進到重啟之前就被擋下）", log[-200:])
+    stop(proc, code, port)
 
 
 def vision_command(code: Path, ws: Path, base_dir: Path) -> None:

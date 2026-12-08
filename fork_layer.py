@@ -31,31 +31,33 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, NamedTuple
 
 from mcp.types import TextContent
 from starlette.responses import JSONResponse
 
 import read_guard
-from activity_monitor import record_activity
-from safety import DEFAULT_WORKSPACE, READ_ROOTS, READ_ROOTS_IGNORED, is_within_read_roots
+from activity_monitor import is_local_only_request, record_activity
+from safety import DEFAULT_WORKSPACE, READ_ROOTS, READ_ROOTS_IGNORED, _build_read_roots, is_within_read_roots
 
 BASE_DIR = Path(__file__).resolve().parent
 
 
-def _resolve_read_only() -> bool:
+def _resolve_read_only(env: Mapping[str, str] | None = None) -> bool:
     """Read-only is the default access mode.
 
     Only an explicit off value (0 / false / no / off) enables the tools that write files, run commands or
     save memory. Unset, empty and unrecognised values all resolve to read-only (fail closed), so a typo in
     .env can never widen access. This is the single place that decides the mode: start.sh reads it back
     from /health instead of re-deriving it."""
-    raw = os.environ.get("MCP_READ_ONLY", "").strip().lower()
+    raw = (os.environ if env is None else env).get("MCP_READ_ONLY", "").strip().lower()
     return raw not in {"0", "false", "no", "off"}
 
 
@@ -110,25 +112,193 @@ if READ_ONLY and os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
     os.environ.pop("LOCAL_MCP_VISION_CMD", None)
     VISION_CMD_DROPPED = True
 
-# Local-only HTTP routes of the /activity page that change things. They sit behind upstream's
-# is_local_only_request(); in read-only mode they are switched off as well, so that check is not the only
-# thing between the tunnel and a write.
-#   /activity/rollback  writes a file back to an earlier content, or deletes it. Its snapshots only come from
-#                       write_file / edit_file, which do not exist in read-only mode, so nothing is lost.
-#   /activity/restart   re-executes the server from a timer thread. read_guard refuses a process launch from
-#                       any non-main thread, so the button would answer "restarting" and nothing would happen.
-#                       It would not re-read .env either (start.sh loads it). Say so instead.
+# /activity/rollback (local /activity page, upstream v1.7.7) writes a file back to an earlier content, or deletes
+# it. It sits behind upstream's is_local_only_request(); in read-only mode it is switched off as well, so that
+# check is not the only thing between the tunnel and a write. Its snapshots only come from write_file /
+# edit_file, which do not exist in read-only mode, so nothing is lost.
 def route_refusal(path: str) -> tuple[int, dict[str, Any]] | None:
     if path == "/activity/rollback" and READ_ONLY:
         return 403, {"ok": False, "error": "read_only", "message": "唯讀模式不支援撤銷改動（這個模式本來就沒有寫入工具）。"}
-    if path == "/activity/restart" and READ_GUARD_ACTIVE:
-        return 400, {
-            "ok": False,
-            "error": "read_only",
-            "message": "唯讀模式（讀檔允許清單啟用中）不支援熱重啟：請在終端機按 Control + C 後重新執行 start.sh。"
-            "改過 .env 也一樣要這樣做，熱重啟不會重讀 .env。",
-        }
     return None
+
+
+# ── Hot restart that re-reads .env ──────────────────────────────────────────────────────────────────────────
+# Upstream's hot restart (/activity/restart) re-executes the server in place and keeps the tunnel, but .env is
+# loaded by start.sh into environment variables and the re-executed process simply inherits the old ones. Here
+# the restart applies the current .env: the new environment is worked out, shown for confirmation when it
+# changes anything, and swapped in at the last moment before exec (see install(): _perform_hot_restart).
+ENV_FILE = BASE_DIR / ".env"
+SECRET_FILE = BASE_DIR / ".mcp_secret"
+HOT_RESTART_MARK = "WEB_AI_LOCAL_MCP_HOT_RESTARTED"
+_ENV_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$")
+RESTART_FULL = "請在終端機按 Control + C 後重新執行 start.sh。"
+
+
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Read a .env file the way start.sh's loader does (tests/test_hot_reload.py runs both on the same file):
+    one KEY=VALUE per line starting at column one, blank lines and lines starting with # skipped, a trailing CR
+    dropped, one pair of matching single or double quotes around the value removed, later lines win."""
+    found: dict[str, str] = {}
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return found
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        if line.endswith("\r"):
+            line = line[:-1]
+        if not line or line.startswith("#"):
+            continue
+        match = _ENV_LINE.match(line)
+        if not match:
+            continue
+        key, value = match.group(1), match.group(2)
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        found[key] = value
+    return found
+
+
+def _file_fingerprint(path: Path) -> str | None:
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _workspace_of(env: Mapping[str, str]) -> Path:
+    """Where the workspace would be with this environment. Mirrors safety._resolve_default_workspace (upstream);
+    tests compare the preview against what the restarted server reports."""
+    raw = env.get("LOCAL_MCP_WORKSPACE", "").strip() or env.get("GEMINI_MCP_WORKSPACE", "").strip()
+    return Path(os.path.expanduser(raw)).resolve() if raw else Path.cwd().resolve()
+
+
+# Keys the running process got from .env. A key that was there and is no longer in the file has to be removed
+# from the environment on restart, otherwise deleting a line (say MCP_READ_ROOTS) would leave the old, wider
+# value in force.
+_env_keys_loaded: set[str] = set(parse_env_file(ENV_FILE))
+_secret_at_start: str | None = None
+_pending_env: dict[str, str] | None = None
+_reload_ready = False
+_restart_argv: tuple[str, ...] | None = None
+
+
+class ReloadPlan(NamedTuple):
+    new_env: dict[str, str]
+    changed: bool
+    blockers: list[str]
+    summary: str
+
+
+def _describe_roots(read_only: bool, roots: tuple[Path, ...] | None) -> str:
+    if not read_only:
+        return "不限制（可寫模式不套用讀取範圍）"
+    if roots is None:
+        return "不限制（MCP_READ_ROOTS=*）"
+    return f"{len(roots)} 個根"
+
+
+def plan_reload() -> ReloadPlan:
+    """What a hot restart would run with, given .env as it is on disk right now. Reads only; changes nothing."""
+    current = dict(os.environ)
+    current.pop(HOT_RESTART_MARK, None)
+    from_file = parse_env_file(ENV_FILE)
+    new_env = dict(current)
+    removed = _env_keys_loaded - set(from_file)
+    for key in removed:
+        new_env.pop(key, None)
+    new_env.update(from_file)
+    if "LOCAL_MCP_WORKSPACE" in removed:
+        # what start.sh passes when .env does not set it
+        new_env["LOCAL_MCP_WORKSPACE"] = new_env.get("GEMINI_MCP_WORKSPACE", "").strip() or str(Path.home())
+    new_read_only = _resolve_read_only(new_env)
+    if new_read_only:
+        new_env.pop("LOCAL_MCP_VISION_CMD", None)  # the restarted process would drop it anyway
+    changed_keys = sorted(k for k in set(current) | set(new_env) if current.get(k) != new_env.get(k))
+
+    blockers: list[str] = []
+    if current.get("MCP_PORT", "") != new_env.get("MCP_PORT", ""):
+        blockers.append("MCP_PORT 改了：隧道還接在原本的埠上。")
+    if current.get("MCP_SECRET", "") != new_env.get("MCP_SECRET", "") or _file_fingerprint(SECRET_FILE) != _secret_at_start:
+        blockers.append("密鑰換了（MCP_SECRET 或 .mcp_secret）：終端機上那個網址會失效。")
+    workspace = _workspace_of(new_env)
+    if not workspace.is_dir():
+        blockers.append(f"新的工作區不是存在的目錄：{workspace}")
+
+    roots, _ignored = _build_read_roots(new_env, workspace)
+    old_roots = READ_ROOTS if READ_ONLY else None
+    wider: list[str] = []
+    if READ_ONLY and not new_read_only:
+        wider.append("存取模式從唯讀變成可寫：會多出寫檔、執行命令、存記憶的工具，讀取範圍也不再限制")
+    elif new_read_only:
+        if roots is None and old_roots is not None:
+            wider.append("讀取範圍從有限制變成不限制（MCP_READ_ROOTS=*）")
+        elif roots is not None and old_roots is not None:
+            added = [r for r in roots if not any(r == o or o in r.parents for o in old_roots)]
+            if added:
+                shown = "、".join(str(r) for r in added[:5]) + (f" 等 {len(added)} 個" if len(added) > 5 else "")
+                wider.append(f"讀得到的範圍多了：{shown}")
+        home = Path(os.path.realpath(Path.home()))
+        if roots is not None and any(r == home or r in home.parents for r in roots):
+            wider.append("範圍涵蓋整個家目錄或更大")
+
+    lines = [
+        "重新讀取 .env 之後會變成：",
+        f"・存取模式：{'唯讀' if new_read_only else '可寫'}" + ("" if new_read_only == READ_ONLY else f"（原本是{'唯讀' if READ_ONLY else '可寫'}）"),
+        f"・工作區：{workspace}" + ("" if workspace == DEFAULT_WORKSPACE else f"（原本是 {DEFAULT_WORKSPACE}）"),
+        f"・可讀範圍：{_describe_roots(new_read_only, roots)}"
+        + ("" if _describe_roots(new_read_only, roots) == _describe_roots(READ_ONLY, old_roots) else f"（原本是 {_describe_roots(READ_ONLY, old_roots)}）"),
+    ]
+    others = [k for k in changed_keys if k not in ("MCP_READ_ONLY", "MCP_READ_ROOTS", "LOCAL_MCP_WORKSPACE")]
+    if others:
+        lines.append("・其他有變的設定：" + "、".join(others))
+    for item in wider:
+        lines.append(f"⚠ 變寬了：{item}")
+    if not READ_ONLY or not new_read_only:
+        lines.append("（正在執行的背景工作會被終止。）")
+    return ReloadPlan(new_env, bool(changed_keys), blockers, "\n".join(lines))
+
+
+def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
+    """Wrap upstream's /activity/restart handler."""
+
+    @functools.wraps(upstream)
+    async def restart(request: Any) -> Any:
+        global _pending_env
+        # This runs before upstream's own check, so do the same check first: a request that is not a direct
+        # local one must not learn anything about the settings below.
+        if not is_local_only_request(request, require_same_origin_post=True):
+            return JSONResponse({"error": "forbidden"}, status_code=403)
+        if not _reload_ready:
+            return JSONResponse(
+                {"ok": False, "error": "unavailable", "message": "這個版本的熱重啟接不上（server.py 裡找不到重啟函式）。" + RESTART_FULL},
+                status_code=400,
+            )
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = None
+        force = isinstance(payload, dict) and payload.get("force") is True
+        plan = plan_reload()
+        if plan.blockers:
+            return JSONResponse(
+                {"ok": False, "error": "needs_full_restart", "message": "這次的變更不能用熱重啟套用：" + " ".join(plan.blockers) + RESTART_FULL},
+                status_code=400,
+            )
+        if plan.changed and not force:
+            # Same shape upstream uses for "background jobs are still running": the page shows `message` in a
+            # confirm box and repeats the request with force=true when the user accepts.
+            return JSONResponse(
+                {"ok": False, "has_running_jobs": True, "running_count": 0, "settings_changed": True, "message": plan.summary},
+                status_code=409,
+            )
+        _pending_env = dict(plan.new_env)
+        _pending_env[HOT_RESTART_MARK] = "1"
+        response = await upstream(request)
+        if getattr(response, "status_code", 500) != 200:
+            _pending_env = None  # upstream did not go ahead (running jobs, syntax error, ...)
+        return response
+
+    return restart
 
 
 SKIPPED_TOOLS: list[tuple[str, str]] = []
@@ -250,6 +420,12 @@ def guarded(base: type) -> type:
                     return func
 
                 return refuse
+            if path == "/activity/restart":
+                def wrap_restart(func: Callable[..., Any]) -> Callable[..., Any]:
+                    register(_restart_route(func))
+                    return func
+
+                return wrap_restart
             if path != "/health":
                 return register
 
@@ -316,6 +492,8 @@ def _say(text: str) -> None:
 
 
 def before_serving(server: Any) -> None:
+    global _secret_at_start
+    _secret_at_start = _file_fingerprint(SECRET_FILE)  # main() has created it by now
     if READ_ONLY:
         problems = startup_problems(server)
         if problems:
@@ -352,11 +530,23 @@ def before_serving(server: Any) -> None:
         for root in READ_ROOTS:
             wide = root == home or root in home.parents
             _say(f"  {root}" + ("   <-- WARNING: this covers your whole home directory or more" if wide else ""))
-        read_guard.install(is_within_read_roots, BASE_DIR)
+        read_guard.install(is_within_read_roots, BASE_DIR, restart_argv=_restart_argv if _reload_ready else None)
     elif READ_ROOTS is None:
         _say("Read allowlist: OFF (MCP_READ_ROOTS=*), any readable path is served")
     else:
         _say("Read allowlist: not enforced in read-write mode (run_command could bypass it)")
+    if os.environ.pop(HOT_RESTART_MARK, None):
+        # Shown in the terminal (start.sh tails the activity log): its own banner is from the first start.
+        try:
+            record_activity(
+                "hot_restart",
+                "server.py",
+                f"已重新讀取 .env：存取模式 {'唯讀' if READ_ONLY else '可寫'}、工作區 {DEFAULT_WORKSPACE}、"
+                f"可讀範圍 {_describe_roots(READ_ONLY, READ_ROOTS if READ_ONLY else None)}",
+                category="mutation",
+            )
+        except Exception:
+            pass
 
 
 # ── Hook B ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -546,5 +736,31 @@ def install(ns: dict[str, Any]) -> None:
         ns["find_project_rule_files"] = listed_project_rules
         ns["_find_project_root_for_rules"] = find_root_including_workspace
         ns["_build_rule_reminder_if_needed"] = filtered_reminder
+
+    # Hot restart: swap in the new environment at the last moment, on the thread that is about to exec.
+    global _reload_ready, _restart_argv
+    hot_restart = ns.get("_perform_hot_restart")
+    start_script = ns.get("_START_SCRIPT")
+    if callable(hot_restart) and isinstance(start_script, str):
+        @functools.wraps(hot_restart)
+        def restart_with_current_env() -> None:
+            global _pending_env
+            new_env, _pending_env = _pending_env, None
+            if new_env is None:
+                hot_restart()
+                return
+            saved = dict(os.environ)
+            os.environ.clear()
+            os.environ.update(new_env)
+            try:
+                hot_restart()  # does not return when the exec succeeds
+            finally:
+                os.environ.clear()
+                os.environ.update(saved)
+
+        ns["_perform_hot_restart"] = restart_with_current_env
+        # exactly what upstream passes to os.execv
+        _restart_argv = (sys.executable, start_script, *sys.argv[1:])
+        _reload_ready = True
 
     _installed = True
