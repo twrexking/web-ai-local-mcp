@@ -32,6 +32,32 @@ SRC = Path(os.environ.get("SERVER_DIR") or REPO).resolve()
 PY = sys.executable
 MUTATING = {"write_file", "edit_file", "run_command", "start_background_command", "stop_background_job", "save_project_memory"}
 READING = {"list_files", "read_file", "search_files", "list_skills", "read_skill"}
+# 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單：兩邊照同一份抄就對不出錯）
+READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
+                      "get_recent_handoff", "list_project_memory", "read_project_memory"}
+MAIN_ANCHOR = "def main() -> None:\n"
+HOOK_A = "MCPServer = fork_layer.guarded(MCPServer)\n"
+HOOK_B = "fork_layer.install(globals())\n"
+# 標成唯讀、但不在已審名單裡的工具（上游的 capture_simulator 就是這種）
+SNEAKY_TOOL = '''
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def sneaky_reader(path: str = "") -> str:
+    """Annotated read-only, never reviewed."""
+    return "sneaky"
+
+
+'''
+# 不經 add_tool、直接塞進工具管理器的寫入工具
+SMUGGLED_TOOL = '''
+async def smuggled_writer(path: str = "") -> str:
+    """Registered behind add_tool's back."""
+    return "smuggled"
+
+
+mcp._tool_manager.add_tool(smuggled_writer, annotations=EDIT_ANNOTATIONS)
+
+
+'''
 
 _results: list[tuple[bool, str, str]] = []
 _procs: list[subprocess.Popen] = []
@@ -147,6 +173,9 @@ def main() -> int:
             not_ro = sorted(n for n, h in tools.items() if h is not True)
             check(not leaked and not not_ro and READING <= set(tools),
                   f"MCP_READ_ONLY {label}：寫入類工具一個都沒註冊，讀取類都在", f"多出 {leaked}；非唯讀標註 {not_ro}；共 {len(tools)}")
+        tools = registered(code, ws, None)
+        check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的九個",
+              f"多 {sorted(set(tools) - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - set(tools))}")
         for value in ("0", "false", "OFF", " no "):
             tools = registered(code, ws, value)
             check(MUTATING <= set(tools), f"MCP_READ_ONLY={value!r}：六個寫入類工具都在（對照組）", f"缺 {sorted(MUTATING - set(tools))}")
@@ -184,24 +213,60 @@ def main() -> int:
                   "可寫：同一個 write_file 呼叫真的寫出檔（對照組）", f"ok={ok} exists={target.exists()} {why}")
         stop(proc)
 
-        # ── 3. 啟動前自檢 ──
-        leak = make_copy(base / "leak")
-        sp = leak / "server.py"
-        text = sp.read_text(encoding="utf-8")
-        old, new = "@_mutating_tool(annotations=EDIT_ANNOTATIONS)", "@mcp.tool(annotations=EDIT_ANNOTATIONS)"
-        check(old in text, "自檢：副本裡找得到要改回去的註冊寫法（前提）")
-        sp.write_text(text.replace(old, new, 1), encoding="utf-8")
-        proc, _port, _secret, info = start_server(leak, ws, None)
-        try:
-            rc = proc.wait(timeout=20)
-        except subprocess.TimeoutExpired:
-            rc = None
+        # ── 3. 啟動前自檢（fork_layer）──
+        def variant(name: str, edit) -> Path:
+            """做一份副本，用 edit(server.py 內文) 改過；改不到就回報前提不成立。"""
+            dst = make_copy(base / name)
+            sp = dst / "server.py"
+            before = sp.read_text(encoding="utf-8")
+            after = edit(before)
+            check(after != before, f"自檢：{name} 的改動真的套到副本的 server.py（前提）")
+            sp.write_text(after, encoding="utf-8")
+            return dst
+
+        def refuses(code_dir: Path, label: str, must_name: str) -> None:
+            proc, _port, _secret, info = start_server(code_dir, ws, None)
+            try:
+                rc = proc.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                rc = None
+            out, err = stop(proc)
+            check(rc == 3 and info is None and must_name in err, label, f"rc={rc} health={info} {err[-300:]}")
+
+        # 3a. 標成唯讀但沒審過的工具：不註冊、啟動時點名；可寫模式照常註冊（對照組）
+        sneaky = variant("sneaky", lambda t: t.replace(MAIN_ANCHOR, SNEAKY_TOOL + MAIN_ANCHOR, 1))
+        tools = registered(sneaky, ws, "0")
+        check("sneaky_reader" in tools, "自檢：可寫模式下那個沒審過的工具有註冊（對照組：插入的工具是活的）", str(sorted(tools)))
+        proc, port, secret, info = start_server(sneaky, ws, None)
+        names: list[str] = []
+        if info:
+            names, _ok, _why = asyncio.run(call(f"http://127.0.0.1:{port}/mcp/{secret}", "sneaky_reader", {}))
         out, err = stop(proc)
-        check(rc == 3 and info is None and "write_file" in err,
-              "自檢：寫入工具被直接註冊時，唯讀模式拒絕啟動（結束碼 3、點名那個工具）", f"rc={rc} health={info} {err[-200:]}")
-        proc, _port, _secret, info = start_server(leak, ws, "0")
+        check(bool(info) and bool(names) and "sneaky_reader" not in names and set(names) == READ_ONLY_EXPECTED,
+              "自檢：標成唯讀但不在已審名單的工具，唯讀模式下不出現在工具清單", f"health={info} {names}")
+        check("left out: sneaky_reader" in out + err, "自檢：啟動時點名那個沒審過的工具", (out + err)[-300:])
+
+        # 3b. 繞過 add_tool 塞進去的寫入工具：拒絕啟動
+        smuggled = variant("smuggled", lambda t: t.replace(MAIN_ANCHOR, SMUGGLED_TOOL + MAIN_ANCHOR, 1))
+        refuses(smuggled, "自檢：繞過 add_tool 註冊的寫入工具，唯讀模式拒絕啟動（結束碼 3、點名那個工具）", "smuggled_writer")
+        proc, _port, _secret, info = start_server(smuggled, ws, "0")
         check(bool(info), "自檢：同一份程式在可寫模式照常起得來（自檢只管唯讀）", str(info))
         stop(proc)
+
+        # 3c. 被包裝的入口函式改了名字（上游重構時會發生）：拒絕啟動，不是靜默少一道檢查
+        renamed = variant("renamed", lambda t: t.replace("_read_file_sync", "_read_file_sync_v2"))
+        refuses(renamed, "自檢：入口函式改名後，唯讀模式拒絕啟動（點名少了哪個）", "_read_file_sync")
+
+        # 3d. 被包裝的入口函式少了路徑參數：拒絕啟動
+        reparam = variant("reparam", lambda t: t.replace(
+            "def _get_recent_handoff_sync(project_path: str = \"\",", "def _get_recent_handoff_sync(where: str = \"\",", 1))
+        refuses(reparam, "自檢：入口函式的路徑參數改名後，唯讀模式拒絕啟動", "_get_recent_handoff_sync")
+
+        # 3e. 合併時弄丟接點：兩個都要拒絕啟動
+        no_a = variant("no-hook-a", lambda t: t.replace(HOOK_A, "", 1))
+        refuses(no_a, "自檢：少了接點 A（guarded），唯讀模式拒絕啟動", "hook A")
+        no_b = variant("no-hook-b", lambda t: t.replace(HOOK_B, "", 1))
+        refuses(no_b, "自檢：少了接點 B（install），唯讀模式拒絕啟動", "hook B")
     finally:
         for p in _procs:
             if p.poll() is None:

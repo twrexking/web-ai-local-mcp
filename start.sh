@@ -214,6 +214,14 @@ echo "✅ 本地 MCP 服务已就绪"
 HEALTH_JSON="$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
 ACCESS_MODE="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("mode",""))' 2>/dev/null || true)"
 READ_ROOTS_N="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("read_roots",""))' 2>/dev/null || true)"
+# [fork] 這個 fork 的服務一定會回存取模式。讀不到＝跑起來的不是 fork 的版本（fork_layer 的兩個接點在合併時掉了），
+# 那就是沒有唯讀保護的上游版，不把它開到外面。
+if [ -z "${ACCESS_MODE}" ]; then
+  echo "❌ 本地服务的 /health 没有返回存取模式（mode）：server.py 里 fork_layer 的两个接点可能在合并上游时丢了。"
+  echo "   为避免把没有只读保护的服务暴露到公网，隧道不启动。请先跑 tests/test_read_only.py 并检查 server.py。"
+  read -r -p "按回车键关闭此窗口..."
+  exit 1
+fi
 
 # 7. 启动 Cloudflare 临时安全隧道（默认强制 HTTP/2 并豁免回环代理，避免 502/530）
 echo "🌐 正在连接 Cloudflare 临时安全隧道（HTTP/2 模式），请稍等几秒..."

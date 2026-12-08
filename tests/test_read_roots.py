@@ -50,8 +50,9 @@ PY = sys.executable
 DENY_WORD = "安全攔截"
 CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN")           # 檔案內容
 NAMES = ("GITMSG", "GITNAME", "OUTERMSG", "OUTERNAME")                 # 版控庫的提交訊息與未追蹤檔名
-# 在主執行緒做事的唯讀工具：唯讀模式下沒有背景工作可查（起背景工作的工具沒註冊），所以讀不到任何檔。
-MAIN_THREAD_OK = {"get_background_job", "list_background_jobs"}
+# 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單）。
+READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
+                      "get_recent_handoff", "list_project_memory", "read_project_memory"}
 IO_CALLS = {"open", "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "listdir", "scandir", "run", "Popen",
             "check_output", "system", "create_subprocess_exec", "create_subprocess_shell", "getline", "getlines", "connect"}
 WS_COMMIT = "WS-COMMIT-OK"
@@ -98,7 +99,9 @@ async def evil_executor(path: str) -> str:
 
 '''
 EVIL_NAMES = ("evil_args", "evil_bare", "evil_subprocess", "evil_linecache", "evil_executor")
-EVIL_ANCHOR = "def _non_read_only_tools() -> list[str]:\n"
+EVIL_ANCHOR = "def main() -> None:\n"
+# 繞路工具不在已審名單裡，照常會被濾掉、根本不註冊，那就測不到咽喉層。副本的名單要把它們加進去。
+EVIL_LIST_ANCHOR = '        "read_project_memory",\n    }\n)\n'
 
 _results: list[bool] = []
 _procs: list[subprocess.Popen] = []
@@ -193,8 +196,14 @@ class Layout:
         shutil.copytree(self.code, self.evil_code)
         sp = self.evil_code / "server.py"
         text = sp.read_text(encoding="utf-8")
-        self.evil_ready = EVIL_ANCHOR in text
+        fl = self.evil_code / "fork_layer.py"
+        fl_text = fl.read_text(encoding="utf-8") if fl.is_file() else ""
+        self.evil_ready = EVIL_ANCHOR in text and (EVIL_LIST_ANCHOR in fl_text or not fl.is_file())
         sp.write_text(text.replace(EVIL_ANCHOR, EVIL_TOOLS + EVIL_ANCHOR, 1), encoding="utf-8")
+        if fl.is_file():
+            extra = "".join(f'        "{n}",\n' for n in EVIL_NAMES)
+            fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, '        "read_project_memory",\n' + extra + "    }\n)\n", 1),
+                          encoding="utf-8")
 
     def env(self, read_only: str | None, roots: str | None, ws: Path | None = None) -> dict[str, str]:
         e = {k: v for k, v in os.environ.items()
@@ -503,33 +512,36 @@ def guard_unit(lay: Layout) -> None:
 
 
 def ast_check(lay: Layout) -> None:
+    """輔助檢查：唯讀模式會註冊的工具與資源，本體只把工作丟到工作執行緒；而且沒有用別的方式註冊進來的。"""
     tree = ast.parse((SRC / "server.py").read_text(encoding="utf-8"))
     bad: list[str] = []
-    seen: set[str] = set()
+    seen_read_only: set[str] = set()
     for node in ast.walk(tree):
         if not isinstance(node, ast.AsyncFunctionDef):
             continue
         decs = [ast.unparse(d) for d in node.decorator_list]
         is_tool = any(d.startswith("mcp.tool(") for d in decs)
-        if not is_tool and not any(d.startswith("mcp.resource(") for d in decs):
+        is_resource = any(d.startswith("mcp.resource(") for d in decs)
+        if not is_tool and not is_resource:
             continue
         if is_tool:
-            seen.add(node.name)
-        if node.name in MAIN_THREAD_OK:
-            continue
+            if not any("READ_ONLY_ANNOTATIONS" in d for d in decs):
+                continue   # 寫入類：唯讀模式不註冊，不在這格的範圍
+            seen_read_only.add(node.name)
+            if node.name not in READ_ONLY_EXPECTED:
+                continue   # 標成唯讀但不在已審名單：唯讀模式不註冊
         body = [s for s in node.body if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant))]
-        last = body[-1] if body else None
-        handoff = (isinstance(last, ast.Return) and isinstance(last.value, ast.Await)
-                   and ast.unparse(last.value.value).startswith("asyncio.to_thread("))
-        if not handoff:
-            bad.append(f"{node.name}：最後不是把工作丟到工作執行緒")
+        handoffs = [sub for stmt in body for sub in ast.walk(stmt)
+                    if isinstance(sub, ast.Await) and ast.unparse(sub.value).startswith("asyncio.to_thread(")]
+        if not handoffs:
+            bad.append(f"{node.name}：沒有把工作丟到工作執行緒")
             continue
-        scan = list(body[:-1]) + list(last.value.value.args)       # 丟出去之前的語句，以及 to_thread 的參數（在主執行緒上求值）
-        for stmt in scan:
+        handed = {id(n) for h in handoffs for arg in h.value.args[:1] for n in ast.walk(arg)}   # 被丟出去的那個函式本身
+        for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue   # 巢狀函式是被丟到工作執行緒去跑的那個
             for sub in ast.walk(stmt):
-                if isinstance(sub, ast.Call):
+                if isinstance(sub, ast.Call) and id(sub) not in handed:
                     name = sub.func.attr if isinstance(sub.func, ast.Attribute) else getattr(sub.func, "id", "")
                     if name in IO_CALLS:
                         bad.append(f"{node.name}：主執行緒上呼叫了 {name}()")
@@ -537,9 +549,10 @@ def ast_check(lay: Layout) -> None:
     r = subprocess.run([PY, "-B", "-c", "import asyncio, json, server; print(json.dumps(sorted(t.name for t in asyncio.run(server.mcp.list_tools()))))"],
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
-    check(bool(registered) and registered == seen,
-          "語法樹（輔助）：實際註冊的唯讀工具就是語法樹看得到的那些（沒有用別的方式註冊的）",
-          f"只在註冊清單 {sorted(registered - seen)}；只在語法樹 {sorted(seen - registered)}")
+    check(registered == READ_ONLY_EXPECTED and registered <= seen_read_only,
+          "語法樹（輔助）：實際註冊的就是已審的九個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
+          f"多 {sorted(registered - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - registered)}；"
+          f"語法樹看不到 {sorted(registered - seen_read_only)}")
 
 
 def main() -> int:
