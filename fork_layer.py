@@ -140,11 +140,31 @@ def parse_env_file(path: Path) -> dict[str, str]:
     """Read a .env file the way start.sh's loader does (tests/test_hot_reload.py runs both on the same file):
     one KEY=VALUE per line starting at column one, blank lines and lines starting with # skipped, a trailing CR
     dropped, one pair of matching single or double quotes around the value removed, later lines win."""
-    found: dict[str, str] = {}
+    return _parse_env_bytes(_env_bytes(path) or b"")
+
+
+ENV_FILE_MAX_BYTES = 1024 * 1024
+
+
+def _env_bytes(path: Path) -> bytes | None:
+    """The file's content, read once. b"" when there is no regular file there (start.sh loads .env only
+    `if [ -f ... ]`; a FIFO in its place must not be opened, reading it would block the whole server).
+    None when it is there but cannot be used: unreadable, or far too big to be a settings file."""
+    target = Path(path)
     try:
-        raw = Path(path).read_bytes()
+        if not target.is_file():
+            return b""
+        if target.stat().st_size > ENV_FILE_MAX_BYTES:
+            return None
+        with open(target, "rb") as fh:
+            raw = fh.read(ENV_FILE_MAX_BYTES + 1)
     except OSError:
-        return found
+        return None
+    return None if len(raw) > ENV_FILE_MAX_BYTES else raw
+
+
+def _parse_env_bytes(raw: bytes) -> dict[str, str]:
+    found: dict[str, str] = {}
     for line in raw.decode("utf-8", "replace").split("\n"):
         if line.endswith("\r"):
             line = line[:-1]
@@ -164,12 +184,12 @@ def env_file_problem(path: Path) -> str | None:
     """Why this .env cannot be applied by a hot restart, or None. bash (start.sh's loader) and Python do not
     agree on a NUL byte (bash cuts the value there) or on bytes that are not UTF-8, and a NUL cannot be put in
     an environment variable at all, so such a file is not interpreted here: the answer is a full restart."""
-    try:
-        raw = Path(path).read_bytes()
-    except FileNotFoundError:
-        return None
-    except OSError as exc:
-        return f".env 讀不到（{type(exc).__name__}）。"
+    return _env_bytes_problem(_env_bytes(path))
+
+
+def _env_bytes_problem(raw: bytes | None) -> str | None:
+    if raw is None:
+        return ".env 讀不到，或大得不像設定檔（超過 1 MiB）。"
     if b"\0" in raw:
         return ".env 裡有 NUL 位元組（請先修掉）。"
     try:
@@ -279,10 +299,11 @@ def plan_reload() -> ReloadPlan:
     """What a hot restart would run with, given .env as it is on disk right now. Reads only; changes nothing."""
     current = dict(os.environ)
     current.pop(HOT_RESTART_MARK, None)
-    unreadable = env_file_problem(ENV_FILE)
+    raw = _env_bytes(ENV_FILE)  # read once: what is checked is what is parsed
+    unreadable = _env_bytes_problem(raw)
     if unreadable:
         return ReloadPlan(current, False, [unreadable], "")
-    from_file = parse_env_file(ENV_FILE)
+    from_file = _parse_env_bytes(raw or b"")
     new_env = dict(current)
     removed = _env_keys_loaded - set(from_file)
     for key in removed:
@@ -302,6 +323,10 @@ def plan_reload() -> ReloadPlan:
     changed_keys = sorted(k for k in set(current) | set(new_env) if current.get(k) != new_env.get(k))
 
     blockers: list[str] = []
+    if current.get("HOME", "") != new_env.get("HOME", ""):
+        # `~` in the settings and "does this cover the home directory" would be worked out with the old HOME
+        # here and the new one after the restart.
+        blockers.append("HOME 被 .env 改了：路徑裡的 ~ 會指到別的地方，這裡預覽不準。")
     for key, flag in _FLAG_SETTINGS:
         if flag in sys.argv[1:] and _setting_on(current, key) and not _setting_on(new_env, key):
             blockers.append(f"{key} 關掉了，但服務啟動時的命令列帶著 {flag}，熱重啟會沿用它、關不掉。")
@@ -330,6 +355,13 @@ def plan_reload() -> ReloadPlan:
         if roots is not None and any(r == home or r in home.parents for r in roots):
             wider.append("範圍涵蓋整個家目錄或更大")
 
+    kept_secret = current.get("LOCAL_MCP_SECRETS_FILE", "").strip()
+    if kept_secret and new_env.get("LOCAL_MCP_SECRETS_FILE", "").strip() != kept_secret:
+        wider.append("LOCAL_MCP_SECRETS_FILE 拿掉或換了：原本那個密鑰檔不再擋讀取，裡面的值出現在回覆時也不再遮罩")
+    if not new_read_only and not READ_ONLY:
+        summary_flag = "--require-change-summary" in sys.argv[1:]
+        if _setting_on(current, "MCP_REQUIRE_CHANGE_SUMMARY") and not summary_flag and not _setting_on(new_env, "MCP_REQUIRE_CHANGE_SUMMARY"):
+            wider.append("寫檔不再要求附變更摘要（MCP_REQUIRE_CHANGE_SUMMARY 關掉了）")
     if not new_read_only:
         sudo_now = not READ_ONLY and ("--allow-gui-sudo" in sys.argv[1:] or _setting_on(current, "MCP_ALLOW_GUI_SUDO"))
         if not sudo_now and ("--allow-gui-sudo" in sys.argv[1:] or _setting_on(new_env, "MCP_ALLOW_GUI_SUDO")):
@@ -404,16 +436,10 @@ def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
             )
         _pending_env = dict(plan.new_env)
         _pending_env[HOT_RESTART_MARK] = "1"
-        went_ahead = False
-        try:
-            response = await upstream(request)
-            went_ahead = getattr(response, "status_code", 500) == 200
-            return response
-        finally:
-            if not went_ahead:
-                # Upstream did not go ahead (running jobs, syntax error, an exception). Tidiness only: the
-                # next request works out its own plan and replaces whatever is left here.
-                _pending_env = None
+        # Not cleared when upstream declines (running jobs, syntax error): nothing uses it until a later
+        # request, which sets its own; and clearing here could drop the environment of a restart that an
+        # earlier request already confirmed and whose timer has not fired yet.
+        return await upstream(request)
 
     return restart
 
@@ -865,11 +891,18 @@ def install(ns: dict[str, Any]) -> None:
             global _pending_env
             new_env, _pending_env = _pending_env, None
             saved = dict(os.environ)
+
+            def set_environ(target: dict[str, str]) -> None:
+                # Add first, drop after: other threads never see an empty environment (MCP_SECRET and
+                # LOCAL_MCP_SECRETS_FILE are read at call time by the redaction code).
+                os.environ.update(target)
+                for key in [k for k in os.environ if k not in target]:
+                    del os.environ[key]
+
             _exec_window.open = True  # the throat guard lets this thread re-execute the server, nothing else
             try:
                 if new_env is not None:
-                    os.environ.clear()
-                    os.environ.update(new_env)
+                    set_environ(new_env)
                 hot_restart()  # does not return when the exec succeeds
             except Exception as exc:
                 # e.g. a value the OS refuses as an environment variable. The server keeps running as it was.
@@ -879,8 +912,7 @@ def install(ns: dict[str, Any]) -> None:
                 # Only reached when the process was not replaced.
                 _exec_window.open = False
                 if new_env is not None:
-                    os.environ.clear()
-                    os.environ.update(saved)
+                    set_environ(saved)
                 lock = ns.get("_RESTART_LOCK")
                 if lock is not None:
                     with lock:

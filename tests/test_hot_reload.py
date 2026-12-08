@@ -549,13 +549,21 @@ spec = json.loads(sys.stdin.read())
 import fork_layer
 for path, target in spec.get("relink", []):
     os.unlink(path); os.symlink(target, path)
+if spec.get("fifo"):
+    os.unlink(fork_layer.ENV_FILE); os.mkfifo(fork_layer.ENV_FILE)
 if spec.get("env_after_hex") is not None:
     with open(fork_layer.ENV_FILE, "wb") as fh:
         fh.write(bytes.fromhex(spec["env_after_hex"]))
 try:
     p = fork_layer.plan_reload()
-    print(json.dumps({"changed": p.changed, "blockers": p.blockers, "summary": p.summary,
-                      "workspace": p.new_env.get("LOCAL_MCP_WORKSPACE")}))
+    out = {"changed": p.changed, "blockers": p.blockers, "summary": p.summary,
+           "workspace": p.new_env.get("LOCAL_MCP_WORKSPACE"), "fingerprint": p.fingerprint}
+    if spec.get("relink2"):
+        for path, target in spec["relink2"]:
+            os.unlink(path); os.symlink(target, path)
+        p2 = fork_layer.plan_reload()
+        out["summary2"], out["fingerprint2"] = p2.summary, p2.fingerprint
+    print(json.dumps(out))
 except Exception as exc:
     print(json.dumps({"error": type(exc).__name__ + ": " + str(exc)[:200]}))
 '''
@@ -588,20 +596,28 @@ def plan_cases(root: Path) -> None:
     env_file = code / ".env"
 
     def plan(before: str, after: bytes | None, shell: dict[str, str] | None = None, argv: tuple[str, ...] = (),
-             relink: tuple[tuple[str, str], ...] = ()) -> tuple[dict, str]:
+             relink: tuple[tuple[str, str], ...] = (), relink2: tuple[tuple[str, str], ...] = (),
+             fifo: bool = False) -> tuple[dict, str]:
         """回 (預覽結果, start.sh 對改過之後的 .env 會用的工作區)。"""
         shell_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"} | (shell or {})
+        if env_file.exists() and not env_file.is_file():
+            env_file.unlink()       # 上一個案例留下的 FIFO：對它寫檔會卡住
         env_file.write_text(before, encoding="utf-8")
         env = start_sh_env(shell_env, env_file) | {"PYTHONDONTWRITEBYTECODE": "1"}
-        spec = {"env_after_hex": None if after is None else after.hex(), "relink": [list(x) for x in relink]}
-        r = subprocess.run([PY, "-B", "-c", PLAN_PROG, *argv], cwd=code, env=env, input=json.dumps(spec),
-                           capture_output=True, text=True, timeout=60)
+        spec = {"env_after_hex": None if after is None else after.hex(), "relink": [list(x) for x in relink],
+                "relink2": [list(x) for x in relink2], "fifo": fifo}
         try:
+            r = subprocess.run([PY, "-B", "-c", PLAN_PROG, *argv], cwd=code, env=env, input=json.dumps(spec),
+                               capture_output=True, text=True, timeout=20)
             got = json.loads(r.stdout.strip().splitlines()[-1])
+        except subprocess.TimeoutExpired:
+            got = {"error": "卡住了（20 秒沒回來）"}
         except (IndexError, ValueError):
             got = {"error": r.stderr[-300:]}
         expected_ws = ""
-        if after is not None and b"\0" not in after:
+        if fifo:
+            expected_ws = start_sh_env(shell_env, env_file).get("LOCAL_MCP_WORKSPACE", "")
+        elif after is not None and len(after) < 100_000 and b"\0" not in after:
             try:
                 after.decode("utf-8")
                 expected_ws = start_sh_env(shell_env, env_file).get("LOCAL_MCP_WORKSPACE", "")
@@ -618,6 +634,46 @@ def plan_cases(root: Path) -> None:
     check(bool(got.get("blockers")) and ".env" in " ".join(got.get("blockers", [])), "預覽：.env 有 NUL 位元組 → 不能用熱重啟套用", str(got))
     got, _ = plan(base_line, base_line.encode() + b"ODD=\xff\xfeZ\n")
     check(bool(got.get("blockers")) and ".env" in " ".join(got.get("blockers", [])), "預覽：.env 不是 UTF-8 → 不能用熱重啟套用", str(got))
+
+    got, from_start_sh = plan(base_line, None, fifo=True)
+    check(got.get("blockers") == [] and got.get("workspace") == from_start_sh == str(home),
+          "預覽：.env 換成一個 FIFO（不是一般檔案）→ 不會卡住，跟 start.sh 一樣當成沒有 .env", f"{got} start.sh={from_start_sh!r}")
+    got, _ = plan(base_line, base_line.encode() + b"BIG=" + b"x" * (2 * 1024 * 1024) + b"\n")
+    check(bool(got.get("blockers")) and ".env" in " ".join(got.get("blockers", [])), "預覽：.env 大得不像設定檔（2 MiB）→ 不能用熱重啟套用", str(got)[:300])
+
+    # HOME 被 .env 改掉：~ 的展開、家目錄的判斷都會跟著變，預覽算不準，不套用
+    got, _ = plan(base_line + "MCP_READ_ROOTS=~/Users\n", (base_line + "MCP_READ_ROOTS=~/Users\nHOME=/\n").encode())
+    check(any("HOME" in x for x in got.get("blockers", [])), "預覽：.env 新加 HOME=/（~ 會指到別處）→ 不能用熱重啟套用", str(got))
+
+    got, _ = plan(base_line, (base_line + "MCP_READ_ROOTS=/\n").encode())
+    check("涵蓋整個家目錄或更大" in str(got.get("summary")), "預覽：讀取範圍加了 /（家目錄的上層）→ 警告涵蓋整個家目錄或更大", str(got))
+
+    # 保護變弱也算變寬
+    sec = root / "p-secrets.env"
+    sec.write_text("API_TOKEN=abcdef0123456789abcdef\n", encoding="utf-8")
+    with_sec = base_line + f"LOCAL_MCP_SECRETS_FILE={sec}\n"
+    got, _ = plan(with_sec, base_line.encode())
+    check("變寬" in str(got.get("summary")) and "LOCAL_MCP_SECRETS_FILE" in str(got.get("summary")),
+          "預覽：LOCAL_MCP_SECRETS_FILE 那一行刪掉（那個檔不再受保護、內容不再遮罩）→ 確認文字警告", str(got))
+    got, _ = plan(with_sec, (base_line + f"LOCAL_MCP_SECRETS_FILE={root / 'p-other.env'}\n").encode())
+    check("變寬" in str(got.get("summary")) and "LOCAL_MCP_SECRETS_FILE" in str(got.get("summary")),
+          "預覽：LOCAL_MCP_SECRETS_FILE 換成別的檔 → 一樣警告", str(got))
+    got, _ = plan(base_line, with_sec.encode())
+    check(got.get("changed") is True and "變寬" not in str(got.get("summary")),
+          "預覽：新設 LOCAL_MCP_SECRETS_FILE（多一層保護）→ 要確認，沒有「變寬」（對照組）", str(got))
+    got, _ = plan(base_line + "MCP_READ_ONLY=0\nMCP_REQUIRE_CHANGE_SUMMARY=yes\n", (base_line + "MCP_READ_ONLY=0\n").encode())
+    check(got.get("blockers") == [] and "變寬" in str(got.get("summary")) and "MCP_REQUIRE_CHANGE_SUMMARY" in str(got.get("summary")),
+          "預覽：可寫模式關掉 MCP_REQUIRE_CHANGE_SUMMARY（命令列沒帶旗標，關得掉）→ 確認文字警告寫檔不再要求附摘要", str(got))
+
+    # 確認的指紋涵蓋生效的範圍：文字一樣、連結指到的地方不同，是兩份
+    link3 = root / "p-link3"
+    link3.symlink_to(home)
+    (home / "sub1").mkdir()
+    (home / "sub2").mkdir()
+    got, _ = plan(base_line + f"MCP_READ_ROOTS={link3}\n", None, relink=((str(link3), str(home / "sub1")),),
+                  relink2=((str(link3), str(home / "sub2")),))
+    check(got.get("summary") == got.get("summary2") and bool(got.get("fingerprint")) and got.get("fingerprint") != got.get("fingerprint2"),
+          "預覽：確認之後連結又換了目標、確認文字一模一樣 → 指紋不同（要再確認一次）", str(got))
 
     # 讀取範圍裡的連結換了目標：.env 一個字沒改，生效的範圍變了
     link = root / "p-link"
