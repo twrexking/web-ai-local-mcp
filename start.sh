@@ -98,7 +98,7 @@ echo ""
 
 # Validate PORT
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
-  echo "❌ 无效端口号：$PORT（请在 .env 中设置 1-65535 之间的整数）"
+  echo "❌ 无效端口号：${PORT}（请在 .env 中设置 1-65535 之间的整数）"
   read -r -p "按回车键关闭此窗口..."
   exit 1
 fi
@@ -163,7 +163,7 @@ if [ -n "$EXISTING_PIDS" ]; then
       echo "ℹ️  检测到旧的本地 MCP 服务 (PID $pid)，正在重启..."
       kill_with_fallback "$pid"
     else
-      echo "❌ 本地端口 $PORT 已被其他程序占用（PID: $pid - $CMD_LINE）。"
+      echo "❌ 本地端口 $PORT 已被其他程序占用（PID: $pid - ${CMD_LINE}）。"
       read -r -p "按回车键关闭此窗口..."
       exit 1
     fi
