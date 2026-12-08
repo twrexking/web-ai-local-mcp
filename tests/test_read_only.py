@@ -176,6 +176,40 @@ def main() -> int:
         tools = registered(code, ws, None)
         check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的九個",
               f"多 {sorted(set(tools) - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - set(tools))}")
+        # 給模型的指示與服務描述：唯讀模式不能提到它沒有的工具（上游的文字會叫模型主動存記憶、起背景命令）
+        absent = ("save_project_memory", "write_file", "edit_file", "run_command", "start_background_command",
+                  "capture_simulator", "LOCAL_MCP_VISION_CMD")
+        said = {}
+        for value in (None, "0"):
+            r = subprocess.run([PY, "-B", "-c", "import json, server; print(json.dumps([server.mcp.instructions, server.mcp.description]))"],
+                               cwd=code, env=base_env(ws, value), capture_output=True, text=True, timeout=60)
+            said[value] = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else ["", ""]
+        ro_ins, ro_desc = said[None]
+        rw_ins, rw_desc = said["0"]
+        check("READ-ONLY" in ro_ins and str(ws) in ro_ins and not [w for w in absent if w in ro_ins],
+              "唯讀：給模型的指示講明是唯讀、帶工作區路徑，而且沒提到任何不存在的工具", f"提到 {[w for w in absent if w in ro_ins]}：{ro_ins[:120]}")
+        check("唯讀" in (ro_desc or "") and "执行终端" not in (ro_desc or ""), "唯讀：服務描述是唯讀的說法", str(ro_desc))
+        check("start_background_command" in rw_ins and "READ-ONLY" not in rw_ins and (rw_desc or "") != (ro_desc or ""),
+              "可寫：指示與描述是上游原文（對照組：兩種模式拿到的真的不一樣）", rw_ins[:120])
+        # 工具自己的描述與輸出也是給模型看的文字（2026-12-08 審查：指示乾淨了，這兩處還在提）
+        empty_home = base / "empty-home"
+        empty_home.mkdir(exist_ok=True)
+        prog = ("import asyncio, json, server\n"
+                "ts = {t.name: t.description or '' for t in asyncio.run(server.mcp.list_tools())}\n"
+                "print(json.dumps([ts.get('read_image', ''), server._list_project_memory_sync(''),"
+                " asyncio.run(server.resource_project_memory_index('nothing-here'))]))\n")
+        texts = {}
+        for value in (None, "0"):
+            r = subprocess.run([PY, "-B", "-c", prog], cwd=code, env=base_env(ws, value) | {"HOME": str(empty_home)},
+                               capture_output=True, text=True, timeout=60)
+            texts[value] = json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else ["?", "?", "?"]
+        ro_img, ro_mem, ro_res = texts[None]
+        check(ro_img not in ("", "?") and "LOCAL_MCP_VISION_CMD" not in ro_img and "vision" not in ro_img.lower(),
+              "唯讀：read_image 的工具描述不提視覺命令", ro_img[:160])
+        check(ro_mem != "?" and "save_project_memory" not in ro_mem and "save_project_memory" not in ro_res,
+              "唯讀：查記憶的回覆與記憶資源不叫模型去用 save_project_memory", (ro_mem + " ｜ " + ro_res)[-220:])
+        check("LOCAL_MCP_VISION_CMD" in texts["0"][0] and "save_project_memory" in texts["0"][1],
+              "可寫：同樣兩處是上游原文（對照組：這兩句本來就在）", (texts["0"][0] + " ｜ " + texts["0"][1])[-220:])
         for value in ("0", "false", "OFF", " no "):
             tools = registered(code, ws, value)
             check(MUTATING <= set(tools), f"MCP_READ_ONLY={value!r}：六個寫入類工具都在（對照組）", f"缺 {sorted(MUTATING - set(tools))}")
@@ -261,6 +295,32 @@ def main() -> int:
         reparam = variant("reparam", lambda t: t.replace(
             "def _get_recent_handoff_sync(project_path: str = \"\",", "def _get_recent_handoff_sync(where: str = \"\",", 1))
         refuses(reparam, "自檢：入口函式的路徑參數改名後，唯讀模式拒絕啟動", "_get_recent_handoff_sync")
+
+        # 3f. 名單上的工具被改成不是唯讀的標註（上游把它改成會寫東西時）：唯讀模式不註冊它
+        relabel = variant("relabel", lambda t: t.replace(
+            "@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)\nasync def list_files(",
+            "@mcp.tool(annotations=EDIT_ANNOTATIONS)\nasync def list_files(", 1))
+        tools = registered(relabel, ws, None)
+        check("list_files" not in tools and "read_file" in tools,
+              "自檢：名單上的工具若標註不是唯讀，唯讀模式也不註冊（標註與名單是兩道）", str(sorted(tools)))
+
+        # 3g. 啟動自檢之後才被註冊進去的工具（自檢只在起服務前看一次）：呼叫不到
+        late_add = ('    if "evil_late" not in mcp._tool_manager._tools:\n'
+                    '        async def evil_late() -> str:\n'
+                    '            return "LATE-TOOL-RAN"\n'
+                    '        mcp._tool_manager.add_tool(evil_late, annotations=READ_ONLY_ANNOTATIONS)\n')
+        head = "async def health_check(_request: Request) -> JSONResponse:\n"
+        late = variant("late", lambda t: t.replace(head, head + late_add, 1))
+        results = {}
+        for value in ("0", None):
+            proc, port, secret, info = start_server(late, ws, value)
+            if info:
+                results[value] = asyncio.run(call(f"http://127.0.0.1:{port}/mcp/{secret}", "evil_late", {}))
+            stop(proc)
+        rw = results.get("0", ([], False, ""))
+        ro = results.get(None, ([], True, "沒起來"))
+        check(rw[1] and "LATE-TOOL-RAN" in rw[2], "自檢：可寫模式下那個晚註冊的工具呼叫得到（對照組：它真的有被註冊）", str(rw[1:]))
+        check(not ro[1] and "LATE-TOOL-RAN" not in ro[2], "自檢：唯讀模式下，啟動之後才註冊的工具呼叫不到", str(ro[1:]))
 
         # 3e. 合併時弄丟接點：兩個都要拒絕啟動
         no_a = variant("no-hook-a", lambda t: t.replace(HOOK_A, "", 1))

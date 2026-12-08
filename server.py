@@ -8,12 +8,15 @@ import atexit
 import base64
 import difflib
 import fnmatch
+import hashlib
+import json
 import os
 import re
 import secrets
 import shlex
 import shutil
 import signal
+import stat
 import string
 import subprocess
 import sys
@@ -25,17 +28,21 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from mcp.types import ImageContent, TextContent, ToolAnnotations
+from mcp.types import Icon, ImageContent, TextContent, ToolAnnotations
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from activity_monitor import (
+    MAX_ROLLBACK_BYTES,
+    claim_rollback_snapshot,
+    commit_rollback_snapshot,
     count_unified_diff_lines,
     get_activity_snapshot,
     get_recent_events,
     is_local_only_request,
     is_recorded_file_path,
     record_activity,
+    release_rollback_claim,
     rename_session,
     render_activity_html,
 )
@@ -176,9 +183,23 @@ SERVER_INSTRUCTIONS = (
     "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
     "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
     "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
+    "After resolving a non-trivial bug, hitting an environment or third-party tool quirk, or "
+    "finalizing an architecture/design decision, proactively call `save_project_memory` to record "
+    "a concise card (never routine logs or secrets); `.web-ai-memory/` is automatically excluded "
+    "from Git via `.git/info/exclude` so local notes are never pushed. "
     "For long-running commands (>30s, such as `xcodebuild`, `swift test`, or large builds), "
-    "ALWAYS use `start_background_command` followed by `get_background_job` instead of polling "
-    "with `run_command` `for`/`sleep` loops."
+    "ALWAYS use `start_background_command` instead of polling with `run_command` `for`/`sleep` loops. "
+    "After starting a background job, you may continue other independent file/code work immediately—"
+    "when any background job finishes, exits with an error, or stalls without log output, a notice "
+    "is automatically appended to your subsequent tool results."
+    + (
+        " Visual inspection is enabled via `read_image(path, question=...)` and "
+        "`capture_simulator(question=..., device='booted')`: after iOS UI changes, "
+        "call `capture_simulator` directly with a concrete checklist to capture the booted "
+        "simulator and inspect layout, alignment, overlap, text truncation, and contrast in one call."
+        if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
+        else " On macOS, you can call `capture_simulator(device='booted')` to capture a booted iOS Simulator screenshot in one call."
+    )
     + (
         " Whenever you call `write_file` or `edit_file` to create or modify any file, "
         "you MUST include a concise summary list at the end of your reply stating every "
@@ -218,9 +239,46 @@ def _extract_session_info(ctx: Context | None) -> tuple[str, str]:
     return sid or "default", client_name
 
 
+_ICON_FILE = Path(__file__).resolve().parent / "assets" / "icon.png"
+_ICON_PUBLIC_URL = "https://raw.githubusercontent.com/729-chazi/web-ai-local-mcp/main/assets/icon.png"
+_MAX_SERVER_ICON_BYTES = 64 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _load_server_icon_bytes() -> bytes:
+    try:
+        if not _ICON_FILE.is_file():
+            return b""
+        raw = _ICON_FILE.read_bytes()
+        if 0 < len(raw) <= _MAX_SERVER_ICON_BYTES and raw.startswith(_PNG_MAGIC):
+            return raw
+    except OSError:
+        pass
+    return b""
+
+
+_SERVER_ICON_BYTES = _load_server_icon_bytes()
+
+
+def _build_server_icons() -> list[Icon]:
+    icons: list[Icon] = [
+        Icon(src=_ICON_PUBLIC_URL, mime_type="image/png", sizes=["128x128"]),
+    ]
+    if _SERVER_ICON_BYTES:
+        b64 = base64.b64encode(_SERVER_ICON_BYTES).decode("ascii")
+        icons.append(
+            Icon(src=f"data:image/png;base64,{b64}", mime_type="image/png", sizes=["128x128"])
+        )
+    return icons
+
+
 mcp = MCPServer(
     name="web-ai-local-mcp",
-    version="1.6.1",
+    title="Web AI Local MCP",
+    description="读写本地代码与文件、执行终端与后台任务、按需加载 Skills 与项目记忆。",
+    website_url="https://github.com/729-chazi/web-ai-local-mcp",
+    icons=_build_server_icons(),
+    version="1.8.0",
     instructions=SERVER_INSTRUCTIONS,
 )
 
@@ -350,9 +408,36 @@ COMMAND_ANNOTATIONS = ToolAnnotations(
 )
 
 
+_SERVER_BOOT_ID = secrets.token_hex(8)
+_START_CWD = os.getcwd()
+_START_SCRIPT = str(Path(sys.argv[0]).resolve()) if sys.argv and sys.argv[0] else str(Path(__file__).resolve())
+
+
 @mcp.custom_route("/health", methods=["GET"])
 async def health_check(_request: Request) -> JSONResponse:
-    return JSONResponse({"status": "ok", "workspace_exists": DEFAULT_WORKSPACE.is_dir()})
+    return JSONResponse(
+        {
+            "status": "ok",
+            "workspace_exists": DEFAULT_WORKSPACE.is_dir(),
+            "boot_id": _SERVER_BOOT_ID,
+        }
+    )
+
+
+@mcp.custom_route("/favicon.ico", methods=["GET"])
+@mcp.custom_route("/favicon.png", methods=["GET"])
+@mcp.custom_route("/apple-touch-icon.png", methods=["GET"])
+async def favicon_route(_request: Request) -> Response:
+    if not _SERVER_ICON_BYTES:
+        return Response(status_code=404)
+    return Response(
+        content=_SERVER_ICON_BYTES,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "public, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @mcp.custom_route("/activity", methods=["GET"])
@@ -438,6 +523,218 @@ async def activity_stop_bg_job(request: Request) -> JSONResponse:
         return JSONResponse({"ok": False, "message": f"停止任务异常：{e}"}, status_code=500)
     ok = not msg.startswith("错误") and not msg.startswith("警告")
     return JSONResponse({"ok": ok, "message": msg}, status_code=200 if ok else 400)
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    """Atomically write exact raw bytes to target without newline or encoding normalization."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".{target.name}.tmp.{secrets.token_hex(4)}"
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _perform_rollback_sync(event_id: int, force: bool = False) -> tuple[int, dict[str, Any]]:
+    t0 = time.monotonic()
+    claim_state, snap = claim_rollback_snapshot(event_id)
+    if claim_state == "already_rolled_back":
+        return 409, {"ok": False, "error": "already_rolled_back", "message": "该改动已经撤销过了。"}
+    if claim_state == "in_progress":
+        return 409, {"ok": False, "error": "in_progress", "message": "该改动正在撤销中，请稍候。"}
+    if claim_state != "claimed" or snap is None:
+        return 404, {"ok": False, "error": "not_found", "message": "未找到该改动的回滚快照（可能服务已重启或超出近期快照缓存）。"}
+
+    committed = False
+    try:
+        raw_target = Path(str(snap["target_path"]))
+        before_existed = bool(snap.get("before_existed"))
+        before_bytes = snap.get("before_bytes")
+        expected_sha = str(snap.get("after_sha256") or "")
+
+        with _get_file_lock(raw_target):
+            if raw_target.is_symlink():
+                return 409, {"ok": False, "error": "symlink_blocked", "message": "目标路径已被替换为符号链接，已拒绝回滚以防误改链接目标。"}
+            if raw_target.exists() and raw_target.is_dir():
+                return 409, {"ok": False, "error": "is_directory", "message": "目标路径当前是目录而非文件，无法回滚。"}
+
+            target = _resolve_path(str(raw_target))
+            if is_protected_write_path(target) or is_protected_secret_file(target):
+                return 403, {"ok": False, "error": "forbidden", "message": f"安全拦截：禁止回滚受保护路径 {target}"}
+
+            if target.is_file():
+                try:
+                    cur_bytes = target.read_bytes()
+                except OSError as exc:
+                    return 500, {"ok": False, "error": "read_failed", "message": f"读取当前文件失败：{exc}"}
+                cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+                if not force and (not expected_sha or cur_sha != expected_sha):
+                    return 409, {
+                        "ok": False,
+                        "conflict": True,
+                        "message": "该文件在这次改动之后又被修改过，强制撤销会覆盖后续改动。",
+                    }
+            else:
+                if not force:
+                    return 409, {
+                        "ok": False,
+                        "conflict": True,
+                        "message": "目标文件当前已不存在，确认仍要恢复回滚前的状态吗？",
+                    }
+
+            try:
+                if before_existed:
+                    if not isinstance(before_bytes, (bytes, bytearray)):
+                        return 500, {"ok": False, "error": "missing_snapshot", "message": "快照内容缺失，无法恢复。"}
+                    _atomic_write_bytes(target, bytes(before_bytes))
+                    action_desc = f"已恢复到事件 #{event_id} 修改前的版本"
+                else:
+                    target.unlink(missing_ok=True)
+                    action_desc = f"已删除事件 #{event_id} 新建的文件"
+            except OSError as exc:
+                return 500, {"ok": False, "error": "write_failed", "message": f"回滚写入失败：{exc}"}
+
+            commit_rollback_snapshot(event_id)
+            committed = True
+
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "rollback_file",
+            str(target),
+            action_desc,
+            category="mutation",
+            duration_ms=dur_ms,
+        )
+        return 200, {"ok": True, "message": action_desc, "event_id": event_id}
+    finally:
+        if not committed:
+            release_rollback_claim(event_id)
+
+
+@mcp.custom_route("/activity/rollback", methods=["POST"])
+async def activity_rollback_file(request: Request) -> JSONResponse:
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    raw_eid = payload.get("event_id")
+    if isinstance(raw_eid, bool) or raw_eid is None:
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    try:
+        event_id = int(raw_eid)
+    except (TypeError, ValueError):
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    if event_id <= 0:
+        return JSONResponse({"error": "invalid_event_id"}, status_code=400)
+    force = bool(payload.get("force", False))
+    status_code, body = await asyncio.to_thread(_perform_rollback_sync, event_id, force)
+    return JSONResponse(body, status_code=status_code)
+
+
+_RESTART_LOCK = threading.Lock()
+_RESTART_PENDING = False
+
+
+def _perform_hot_restart() -> None:
+    """Cleanly terminate tracked child processes and exec-replace the current Python server in-place."""
+    global _RESTART_PENDING
+    try:
+        _cleanup_bg_jobs_on_exit()
+    except Exception:
+        pass
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        os.chdir(_START_CWD)
+    except OSError:
+        pass
+    try:
+        os.execv(sys.executable, [sys.executable, _START_SCRIPT, *sys.argv[1:]])
+    except Exception as exc:
+        with _RESTART_LOCK:
+            _RESTART_PENDING = False
+        try:
+            sys.stderr.write(f"[hot_restart] os.execv 失败：{exc}\n")
+            sys.stderr.flush()
+        except Exception:
+            pass
+
+
+@mcp.custom_route("/activity/restart", methods=["POST"])
+async def activity_restart_server(request: Request) -> JSONResponse:
+    global _RESTART_PENDING
+    if not is_local_only_request(request, require_same_origin_post=True):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    try:
+        payload = await request.json()
+    except Exception:
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "invalid_json"}, status_code=400)
+
+    force = payload.get("force") is True
+    running = _get_running_bg_jobs_summary()
+    if running and not force:
+        return JSONResponse(
+            {
+                "ok": False,
+                "has_running_jobs": True,
+                "running_count": len(running),
+                "message": f"当前还有 {len(running)} 个后台任务正在运行，热重启会终止这些后台任务。",
+            },
+            status_code=409,
+        )
+
+    # Syntax preflight before execv so a broken server.py never kills the live server or tunnel
+    try:
+        import py_compile
+
+        py_compile.compile(_START_SCRIPT, doraise=True)
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": "syntax_error", "message": f"重启前语法检查未通过，已保留当前服务在线：{exc}"},
+            status_code=400,
+        )
+
+    with _RESTART_LOCK:
+        if _RESTART_PENDING:
+            return JSONResponse(
+                {"ok": True, "previous_boot_id": _SERVER_BOOT_ID, "message": "服务已在重启中"}
+            )
+        _RESTART_PENDING = True
+
+    record_activity(
+        "hot_restart",
+        "server.py",
+        "本机监控页触发不断隧道热重启",
+        category="mutation",
+    )
+    timer = threading.Timer(0.25, _perform_hot_restart)
+    timer.daemon = True
+    timer.start()
+    return JSONResponse(
+        {
+            "ok": True,
+            "previous_boot_id": _SERVER_BOOT_ID,
+            "message": "正在原地热重启 MCP 服务，隧道保持在线",
+        }
+    )
 
 
 @mcp.custom_route("/activity/reveal", methods=["POST"])
@@ -624,9 +921,12 @@ async def list_files(
     max_depth: int = 3,
     include_hidden: bool = False,
     max_entries: int = 300,
+    ctx: Context | None = None,
 ) -> str:
     """List files and folders. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    return await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_list_files_sync, path, recursive, max_depth, include_hidden, max_entries)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _read_file_sync(
@@ -635,15 +935,28 @@ def _read_file_sync(
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
 ) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     line_hint = f"第 {start_line}–{end_line} 行" if end_line else (f"从第 {start_line} 行起" if start_line > 1 else "全文")
-    record_activity(
-        "read_file",
-        str(target),
-        line_hint,
-        category="read",
-        print_to_terminal=False,
-    )
+    try:
+        return _read_file_body(target, start_line, end_line, max_bytes)
+    finally:
+        record_activity(
+            "read_file",
+            str(target),
+            line_hint,
+            category="read",
+            print_to_terminal=False,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+def _read_file_body(
+    target: Path,
+    start_line: int = 1,
+    end_line: int | None = None,
+    max_bytes: int = MAX_READ_BYTES,
+) -> str:
     if not target.exists():
         return f"错误：文件不存在：{target}"
     if not target.is_file():
@@ -754,9 +1067,12 @@ async def read_file(
     start_line: int = 1,
     end_line: int | None = None,
     max_bytes: int = MAX_READ_BYTES,
+    ctx: Context | None = None,
 ) -> str:
     """Read a text file with line numbers. Supports cross-drive paths (e.g. Xcode logs in ~/Library)."""
-    return await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_read_file_sync, path, start_line, end_line, max_bytes)
+    return res + _collect_bg_job_notifications(sid)
 
 
 _IMAGE_MIME_BY_SUFFIX = {
@@ -766,11 +1082,131 @@ _IMAGE_MIME_BY_SUFFIX = {
     ".webp": "image/webp",
     ".gif": "image/gif",
 }
+_IMAGE_SUFFIX_BY_MIME = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+}
 _MAX_IMAGE_BYTES = 2 * 1024 * 1024
+_DEFAULT_VISION_QUESTION = (
+    "请客观描述这张图片中的主要内容、界面布局、文字内容、元素对齐，"
+    "以及是否存在重叠、遮挡、截断或对比度问题。"
+)
+_VISION_PLACEHOLDER_RE = re.compile(r"\{image\}|\{prompt\}")
+_VISION_SEMAPHORE = threading.Semaphore(1)
+_VISION_BLOCKED_SHELLS = {"sh", "bash", "zsh", "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe"}
 
 
-def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
+def _get_vision_timeout_seconds() -> int:
+    try:
+        return max(15, min(int(os.environ.get("LOCAL_MCP_VISION_TIMEOUT", "120")), 300))
+    except ValueError:
+        return 120
+
+
+def _split_vision_template(template: str) -> list[str]:
+    """Split LOCAL_MCP_VISION_CMD safely on both POSIX and Windows (preserving Windows backslashes)."""
+    if os.name == "nt":
+        raw_tokens = shlex.split(template, posix=False)
+        cleaned: list[str] = []
+        for tok in raw_tokens:
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ("'", '"'):
+                tok = tok[1:-1]
+            cleaned.append(tok)
+        return cleaned
+    return shlex.split(template)
+
+
+def _run_local_vision_bridge(image_path: Path, question: str = "") -> tuple[bool, str]:
+    """Invoke the optional LOCAL_MCP_VISION_CMD (shell=False) to visually inspect an image."""
+    template = os.environ.get("LOCAL_MCP_VISION_CMD", "").strip()
+    if not template:
+        return False, ""
+    try:
+        tokens = _split_vision_template(template)
+    except ValueError as exc:
+        return False, redact_secrets(f"LOCAL_MCP_VISION_CMD 语法无效：{exc}")[:2000]
+    if not tokens:
+        return False, "LOCAL_MCP_VISION_CMD 为空。"
+    if "{image}" in tokens[0] or "{prompt}" in tokens[0]:
+        return False, "LOCAL_MCP_VISION_CMD 的可执行程序名不允许包含占位符。"
+    exe_name = Path(tokens[0]).name.lower()
+    if exe_name in _VISION_BLOCKED_SHELLS and any(
+        t.lower() in {"-c", "/c", "-command"} for t in tokens[1:]
+    ):
+        return False, "出于安全原因，LOCAL_MCP_VISION_CMD 不允许通过 shell -c / cmd /c 包装执行，请直接指定视觉 CLI 可执行文件。"
+    if not any("{image}" in tok for tok in tokens[1:]):
+        return False, "LOCAL_MCP_VISION_CMD 缺少必需的 {image} 占位符。"
+
+    cleaned_q = (question or "").replace("\x00", "").strip()[:4000]
+    effective_question = cleaned_q or _DEFAULT_VISION_QUESTION
+    image_str = str(image_path)
+    argv = [tokens[0]] + [
+        _VISION_PLACEHOLDER_RE.sub(
+            lambda m: image_str if m.group(0) == "{image}" else effective_question,
+            tok,
+        )
+        for tok in tokens[1:]
+    ]
+    timeout_sec = _get_vision_timeout_seconds()
+    acquired = _VISION_SEMAPHORE.acquire(timeout=timeout_sec)
+    if not acquired:
+        return False, f"本地视觉代理排队超时（>{timeout_sec}s）。"
+    try:
+        try:
+            proc = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                env=_build_dev_env(),
+                shell=False,
+            )
+        except subprocess.TimeoutExpired:
+            return False, f"本地视觉代理超时（>{timeout_sec}s）。"
+        except (OSError, ValueError) as exc:
+            return False, redact_secrets(f"启动本地视觉代理失败：{exc}")[:2000]
+    finally:
+        _VISION_SEMAPHORE.release()
+
+    raw_out = (proc.stdout or "").strip()
+    raw_err = (proc.stderr or "").strip()
+    if raw_out:
+        try:
+            parsed = json.loads(raw_out)
+            if isinstance(parsed, dict):
+                if parsed.get("ok") is False or proc.returncode != 0:
+                    err_msg = str(parsed.get("error") or parsed.get("message") or raw_err or raw_out)
+                    return False, redact_secrets(err_msg)[:2000]
+                text_val = parsed.get("text")
+                if isinstance(text_val, str):
+                    if text_val.strip():
+                        return True, redact_secrets(text_val.strip())[:8000]
+                    return False, "本地视觉代理返回空文本。"
+        except json.JSONDecodeError:
+            pass
+    if proc.returncode == 0 and raw_out:
+        return True, redact_secrets(raw_out)[:8000]
+    err_detail = raw_err or raw_out or f"退出码 {proc.returncode}"
+    return False, redact_secrets(err_detail)[:2000]
+
+
+def _read_image_sync(
+    path: str,
+    max_dimension: int = 2560,
+    question: str = "",
+    sid: str = "default",
+    cname: str = "",
+    action_name: str = "read_image",
+    started_monotonic: float | None = None,
+) -> list[TextContent | ImageContent]:
+    t0 = started_monotonic if started_monotonic is not None else time.monotonic()
     target = _resolve_path(path)
+    if is_protected_secret_file(target):
+        return [TextContent(type="text", text=f"安全拦截：禁止读取隔离密钥文件：{target}")]
     if not target.exists():
         return [TextContent(type="text", text=f"错误：图片文件不存在：{target}")]
     if not target.is_file():
@@ -786,7 +1222,7 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
             )
         ]
 
-    max_dimension = max(256, min(max_dimension, 2048))
+    max_dimension = max(256, min(max_dimension, 4096))
     try:
         orig_size = target.stat().st_size
     except OSError as exc:
@@ -795,10 +1231,11 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
     data: bytes = b""
     out_mime = mime
     note = f"{_human_size(orig_size)}"
+    was_resized = False
+    width = height = 0
 
     # Inspect dimensions & alpha on macOS via `sips`; only resize when needed, preserving alpha PNGs
     if sys.platform == "darwin" and suffix in {".png", ".jpg", ".jpeg"}:
-        width = height = 0
         has_alpha = False
         try:
             info_proc = subprocess.run(
@@ -818,22 +1255,32 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
         except Exception:
             pass
 
-        need_resize = max(width, height) > max_dimension or orig_size > _MAX_IMAGE_BYTES
+        dim_unknown = width == 0 and height == 0
+        need_downscale = max(width, height) > max_dimension or (dim_unknown and orig_size > _MAX_IMAGE_BYTES)
+        need_resize = need_downscale or orig_size > _MAX_IMAGE_BYTES
         if need_resize:
-            # Preserve PNG if image has alpha; fall back to JPEG only if still > 2 MB
-            attempts = (
-                [("png", ".png", "image/png"), ("jpeg", ".jpg", "image/jpeg")]
-                if (suffix == ".png" and has_alpha)
-                else [("jpeg", ".jpg", "image/jpeg")]
+            # Preserve PNG if image has alpha and is being downscaled; otherwise fall back to stepped JPEG quality
+            attempts: list[tuple[str, str, str, int | None]] = []
+            if suffix == ".png" and has_alpha and need_downscale:
+                attempts.append(("png", ".png", "image/png", None))
+            attempts.extend(
+                [
+                    ("jpeg", ".jpg", "image/jpeg", 82),
+                    ("jpeg", ".jpg", "image/jpeg", 65),
+                    ("jpeg", ".jpg", "image/jpeg", 50),
+                ]
             )
-            for fmt, ext, fmt_mime in attempts:
+            for fmt, ext, fmt_mime, quality in attempts:
                 tmp_out = ""
                 try:
                     with tempfile.NamedTemporaryFile(prefix="web_ai_img_", suffix=ext, delete=False) as tf:
                         tmp_out = tf.name
-                    cmd = ["sips", "-Z", str(max_dimension), "-s", "format", fmt]
-                    if fmt == "jpeg":
-                        cmd.extend(["-s", "formatOptions", "82"])
+                    cmd = ["sips"]
+                    if need_downscale:
+                        cmd.extend(["-Z", str(max_dimension)])
+                    cmd.extend(["-s", "format", fmt])
+                    if fmt == "jpeg" and quality is not None:
+                        cmd.extend(["-s", "formatOptions", str(quality)])
                     cmd.extend([str(target), "--out", tmp_out])
                     proc = subprocess.run(cmd, capture_output=True, timeout=15)
                     if proc.returncode == 0 and Path(tmp_out).is_file():
@@ -841,7 +1288,9 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
                         if 0 < len(resized) <= _MAX_IMAGE_BYTES:
                             data = resized
                             out_mime = fmt_mime
-                            note = f"原图 {_human_size(orig_size)} -> 缩放 {_human_size(len(data))}"
+                            was_resized = True
+                            action_label = "缩放" if need_downscale else "压缩"
+                            note = f"原图 {_human_size(orig_size)} -> {action_label} {_human_size(len(data))}"
                             break
                 except Exception:
                     pass
@@ -865,24 +1314,221 @@ def _read_image_sync(path: str, max_dimension: int = 1280) -> list[TextContent |
         except OSError as exc:
             return [TextContent(type="text", text=f"错误：读取图片失败：{exc}")]
 
+    vision_block = ""
+    vision_detail = ""
+    vision_status = "ok"
+    if os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
+        vis_tmp = ""
+        try:
+            vis_path = target
+            # On macOS, convert PNG screenshots to JPEG for the vision bridge (faster & avoids Web UI PNG upload quirks)
+            if sys.platform == "darwin" and suffix == ".png":
+                try:
+                    with tempfile.NamedTemporaryFile(prefix="web_ai_vis_", suffix=".jpg", delete=False) as vtf:
+                        vis_tmp = vtf.name
+                    sips_cmd = ["sips"]
+                    if max(width, height) > max_dimension:
+                        sips_cmd.extend(["-Z", str(max_dimension)])
+                    sips_cmd.extend(["-s", "format", "jpeg", "-s", "formatOptions", "85", str(target), "--out", vis_tmp])
+                    conv = subprocess.run(sips_cmd, capture_output=True, timeout=15)
+                    if conv.returncode == 0 and Path(vis_tmp).is_file() and Path(vis_tmp).stat().st_size > 0:
+                        vis_path = Path(vis_tmp)
+                    else:
+                        try:
+                            Path(vis_tmp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        vis_tmp = ""
+                except (OSError, subprocess.TimeoutExpired):
+                    if vis_tmp:
+                        try:
+                            Path(vis_tmp).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        vis_tmp = ""
+            if not vis_tmp and was_resized:
+                ext = _IMAGE_SUFFIX_BY_MIME.get(out_mime, ".jpg")
+                with tempfile.NamedTemporaryFile(prefix="web_ai_vis_", suffix=ext, delete=False) as vtf:
+                    vis_tmp = vtf.name
+                    vtf.write(data)
+                vis_path = Path(vis_tmp)
+            ok_vis, vis_text = _run_local_vision_bridge(vis_path, question)
+            if ok_vis and vis_text:
+                vision_block = f"\n\n[本地视觉核验结果]\n{vis_text}"
+                vision_detail = vis_text
+                note += " · 视觉桥接"
+            elif vis_text:
+                vision_block = f"\n\n[本地视觉桥接失败]\n{vis_text}"
+                vision_detail = vis_text
+                vision_status = "error"
+                note += " · 视觉桥接失败"
+        finally:
+            if vis_tmp:
+                try:
+                    Path(vis_tmp).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
-        "read_image",
+        action_name,
         str(target),
         note,
         category="read",
+        detail=vision_detail,
+        status=vision_status,
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
+        duration_ms=dur_ms,
     )
     encoded = base64.b64encode(data).decode("ascii")
+    prefix = "已完成模拟器截图" if action_name == "capture_simulator" else "已读取图片"
     return [
-        TextContent(type="text", text=f"已读取图片：{target}（{note}）"),
+        TextContent(type="text", text=f"{prefix}：{target}（{note}）{vision_block}"),
         ImageContent(type="image", data=encoded, mimeType=out_mime),
     ]
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
-async def read_image(path: str, max_dimension: int = 1280) -> list[TextContent | ImageContent]:
-    """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. Note: Gemini Web Custom MCP currently strips ImageContent blocks and only delivers text to the model (upload/paste the image in chat for Gemini Web visual inspection; works visually on clients that support MCP ImageContent such as Claude Desktop/Code)."""
-    return await asyncio.to_thread(_read_image_sync, path, max_dimension)
+async def read_image(
+    path: str,
+    max_dimension: int = 2560,
+    question: str = "",
+    ctx: Context | None = None,
+) -> list[TextContent | ImageContent]:
+    """Read a local image (PNG/JPG/WebP/GIF) and return standard MCP ImageContent. When LOCAL_MCP_VISION_CMD is configured, also runs the local vision bridge with optional `question` and embeds the visual inspection report in TextContent so web clients that strip ImageContent (such as Gemini Web) can still inspect screenshots."""
+    sid, cname = _extract_session_info(ctx)
+    items = await asyncio.to_thread(_read_image_sync, path, max_dimension, question, sid, cname)
+    extra = _collect_bg_job_notifications(sid)
+    if extra and items and isinstance(items[0], TextContent):
+        items[0] = TextContent(type="text", text=items[0].text + extra)
+    return items
+
+
+_SIM_SCREENSHOT_DIR = Path(tempfile.gettempdir()) / "web-ai-local-mcp-sim"
+_MAX_SIM_SCREENSHOTS = 20
+
+
+def _capture_simulator_sync(
+    question: str = "",
+    device: str = "booted",
+    max_dimension: int = 2560,
+    sid: str = "default",
+    cname: str = "",
+) -> list[TextContent | ImageContent]:
+    t0 = time.monotonic()
+    if sys.platform != "darwin":
+        return [TextContent(type="text", text="错误：capture_simulator 仅支持 macOS + Xcode iOS 模拟器。")]
+    dev = str(device or "booted").strip()
+    if not dev or len(dev) > 128 or dev.startswith("-") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in dev):
+        return [TextContent(type="text", text="错误：device 参数无效，请传 'booted' 或有效的模拟器 UDID。")]
+
+    try:
+        _SIM_SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+        st = os.lstat(_SIM_SCREENSHOT_DIR)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return [TextContent(type="text", text="安全拦截：模拟器临时截图目录权限或类型异常。")]
+        try:
+            os.chmod(_SIM_SCREENSHOT_DIR, 0o700)
+        except OSError:
+            pass
+        now_ts = time.time()
+        existing = []
+        for p in _SIM_SCREENSHOT_DIR.glob("sim-*.png"):
+            try:
+                pst = p.stat()
+                existing.append((pst.st_mtime, p))
+            except OSError:
+                continue
+        existing.sort(key=lambda item: item[0], reverse=True)
+        for mtime, old_png in existing[_MAX_SIM_SCREENSHOTS:]:
+            if (now_ts - mtime) < 10:
+                continue
+            try:
+                old_png.unlink(missing_ok=True)
+            except OSError:
+                pass
+    except OSError as exc:
+        return [TextContent(type="text", text=f"错误：创建模拟器截图目录失败：{exc}")]
+
+    out_path = _SIM_SCREENSHOT_DIR / f"sim-{int(time.time())}-{secrets.token_hex(3)}.png"
+    try:
+        proc = subprocess.run(
+            ["xcrun", "simctl", "io", dev, "screenshot", "--type=png", str(out_path)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            shell=False,
+        )
+    except FileNotFoundError:
+        out_path.unlink(missing_ok=True)
+        return [TextContent(type="text", text="错误：未找到 xcrun，请确认已安装 Xcode Command Line Tools。")]
+    except subprocess.TimeoutExpired:
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "capture_simulator",
+            dev,
+            "模拟器截图超时",
+            category="read",
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return [TextContent(type="text", text="错误：模拟器截图超时（>20s），请确认 iOS 模拟器响应正常。")]
+    except OSError as exc:
+        return [TextContent(type="text", text=f"错误：调用 xcrun simctl 失败：{exc}")]
+
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
+        err_msg = (proc.stderr or proc.stdout or "").strip() or f"退出码 {proc.returncode}"
+        try:
+            out_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
+        record_activity(
+            "capture_simulator",
+            dev,
+            f"截图失败：{err_msg[:80]}",
+            category="read",
+            detail=err_msg,
+            status="error",
+            session_id=sid,
+            client_name=cname,
+            duration_ms=dur_ms,
+        )
+        return [TextContent(type="text", text=f"错误：模拟器截图失败（设备：{dev}）：{err_msg}")]
+
+    return _read_image_sync(
+        str(out_path),
+        max_dimension=max_dimension,
+        question=question,
+        sid=sid,
+        cname=cname,
+        action_name="capture_simulator",
+        started_monotonic=t0,
+    )
+
+
+@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
+async def capture_simulator(
+    question: str = "",
+    device: str = "booted",
+    max_dimension: int = 2560,
+    ctx: Context | None = None,
+) -> list[TextContent | ImageContent]:
+    """Capture a screenshot of the booted macOS iOS Simulator (via xcrun simctl) and immediately run visual inspection (ImageContent + optional LOCAL_MCP_VISION_CMD report) in a single call."""
+    sid, cname = _extract_session_info(ctx)
+    items = await asyncio.to_thread(_capture_simulator_sync, question, device, max_dimension, sid, cname)
+    extra = _collect_bg_job_notifications(sid)
+    if extra and items and isinstance(items[0], TextContent):
+        items[0] = TextContent(type="text", text=items[0].text + extra)
+    return items
 
 
 def _search_files_sync(
@@ -896,14 +1542,29 @@ def _search_files_sync(
     if not query:
         return "错误：query 不能为空。"
 
+    t0 = time.monotonic()
     target = _resolve_path(path)
-    record_activity(
-        "search_files",
-        str(target),
-        f"关键词：{query[:60]}",
-        category="read",
-        print_to_terminal=False,
-    )
+    try:
+        return _search_files_body(query, target, is_regex, case_sensitive, file_glob, max_results)
+    finally:
+        record_activity(
+            "search_files",
+            str(target),
+            f"关键词：{query[:60]}",
+            category="read",
+            print_to_terminal=False,
+            duration_ms=max(0, int((time.monotonic() - t0) * 1000)),
+        )
+
+
+def _search_files_body(
+    query: str,
+    target: Path,
+    is_regex: bool = False,
+    case_sensitive: bool = False,
+    file_glob: str = "",
+    max_results: int = 100,
+) -> str:
     if not target.exists():
         return f"错误：路径不存在：{target}"
 
@@ -996,12 +1657,16 @@ async def search_files(
     case_sensitive: bool = False,
     file_glob: str = "",
     max_results: int = 100,
+    ctx: Context | None = None,
 ) -> str:
     """Search text or regex across files. Defaults to the configured workspace (LOCAL_MCP_WORKSPACE); supports cross-drive paths."""
-    return await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+    sid, _ = _extract_session_info(ctx)
+    res = await asyncio.to_thread(_search_files_sync, query, path, is_regex, case_sensitive, file_glob, max_results)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: str) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止写入系统目录：{target}"
@@ -1010,17 +1675,26 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
     if target.exists() and target.is_dir():
         return f"错误：目标是一个目录，无法写入文件：{target}"
 
+    can_snapshot = False
+    old_content = ""
+    old_raw_bytes: bytes | None = None
     with _get_file_lock(target):
         existed = target.is_file()
         if existed and not overwrite:
             return f"错误：文件已存在且 overwrite=False：{target}"
-        old_content = ""
         if existed:
             try:
-                if target.stat().st_size <= 2 * 1024 * 1024:
-                    old_content = target.read_text(encoding="utf-8", errors="replace")
+                if target.stat().st_size <= MAX_ROLLBACK_BYTES:
+                    raw_b = target.read_bytes()
+                    if len(raw_b) <= MAX_ROLLBACK_BYTES:
+                        old_raw_bytes = raw_b
+                        old_content = raw_b.decode("utf-8", errors="replace")
+                        can_snapshot = True
             except OSError:
                 old_content = ""
+                old_raw_bytes = None
+        else:
+            can_snapshot = True
 
         try:
             _atomic_write_text(target, content, exclusive=not overwrite)
@@ -1030,7 +1704,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             return f"错误：写入文件失败 {target}：{exc}"
 
     line_count = len(content.splitlines())
-    byte_count = len(content.encode("utf-8"))
+    content_bytes = content.encode("utf-8")
+    byte_count = len(content_bytes)
     if existed:
         diff_lines = list(
             difflib.unified_diff(
@@ -1054,6 +1729,17 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
             detail += "\n... (新文件内容预览已截断)"
         summary = f"新建文件，共 {line_count} 行"
 
+    rollback_snap = (
+        {
+            "target_path": str(target),
+            "before_existed": existed,
+            "before_bytes": old_raw_bytes if existed else None,
+            "after_sha256": hashlib.sha256(content_bytes).hexdigest(),
+        }
+        if can_snapshot
+        else None
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "write_file",
         str(target),
@@ -1062,6 +1748,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
         detail=detail,
         session_id=sid,
         client_name=cname,
+        duration_ms=dur_ms,
+        rollback_snapshot=rollback_snap,
     )
     return f"已写入文件：{target}（{line_count} 行，{_human_size(byte_count)}）"
 
@@ -1070,7 +1758,8 @@ def _write_file_sync(path: str, content: str, overwrite: bool, sid: str, cname: 
 async def write_file(path: str, content: str, overwrite: bool = True, ctx: Context | None = None) -> str:
     """Create or overwrite a text file. Automatically creates parent directories."""
     sid, cname = _extract_session_info(ctx)
-    return await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
+    res = await asyncio.to_thread(_write_file_sync, path, content, overwrite, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
 
 
 def _edit_file_sync(
@@ -1081,6 +1770,7 @@ def _edit_file_sync(
     sid: str,
     cname: str,
 ) -> str:
+    t0 = time.monotonic()
     target = _resolve_path(path)
     if is_protected_write_path(target):
         return f"安全拦截：禁止修改系统目录：{target}"
@@ -1088,11 +1778,15 @@ def _edit_file_sync(
         return f"安全拦截：禁止修改隔离密钥文件：{target}"
     if not old_text:
         return "错误：old_text 不能为空。"
+    orig_raw_bytes: bytes | None = None
     with _get_file_lock(target):
         if not target.is_file():
             return f"错误：文件不存在：{target}"
         try:
-            original = target.read_text(encoding="utf-8", errors="replace")
+            raw_b = target.read_bytes()
+            if len(raw_b) <= MAX_ROLLBACK_BYTES:
+                orig_raw_bytes = raw_b
+            original = raw_b.decode("utf-8", errors="replace")
         except OSError as exc:
             return f"错误：读取文件失败 {target}：{exc}"
 
@@ -1129,6 +1823,17 @@ def _edit_file_sync(
     full_diff = "\n".join(diff_lines[:200])
     if len(diff_lines) > 200:
         full_diff += "\n... (diff 已截断)"
+    rollback_snap = (
+        {
+            "target_path": str(target),
+            "before_existed": True,
+            "before_bytes": orig_raw_bytes,
+            "after_sha256": hashlib.sha256(updated.encode("utf-8")).hexdigest(),
+        }
+        if orig_raw_bytes is not None
+        else None
+    )
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "edit_file",
         str(target),
@@ -1137,6 +1842,8 @@ def _edit_file_sync(
         detail=full_diff,
         session_id=sid,
         client_name=cname,
+        duration_ms=dur_ms,
+        rollback_snapshot=rollback_snap,
     )
     return f"已修改文件：{target}（替换 {replaced_count} 处）\n```diff\n{redact_secrets(diff_text)}\n```"
 
@@ -1151,7 +1858,108 @@ async def edit_file(
 ) -> str:
     """Modify an existing file by replacing exact old_text with new_text."""
     sid, cname = _extract_session_info(ctx)
-    return await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    res = await asyncio.to_thread(_edit_file_sync, path, old_text, new_text, replace_all, sid, cname)
+    return res + _collect_bg_job_notifications(sid)
+
+
+_HEREDOC_START_RE = re.compile(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?")
+_SHELL_PREAMBLE_RE = re.compile(
+    r"^(?:set\s+-[A-Za-z]+(?:\s+[A-Za-z0-9_-]+)*"
+    r"|export\s+[A-Za-z_][A-Za-z0-9_]*=[^;&|]*"
+    r"|[A-Za-z_][A-Za-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|[^\s;&|]+)"
+    r"|cd\s+[^;&|]+|#!/.*)$"
+)
+_CONTROL_HEADER_RE = re.compile(
+    r"^(?:for\s+.+;\s*do|while\s+.+;\s*do|until\s+.+;\s*do|if\s+.+;\s*then)\s*$"
+)
+_BARE_SYMBOL_RE = re.compile(r"^[\s\{\}\[\]\(\),;'\"`]+$")
+_SKIP_BODY_PREFIXES = ("import ", "from ", "using ", "package ")
+
+
+def _has_unclosed_quote(line: str) -> bool:
+    quote = ""
+    escaped = False
+    for ch in line:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and quote != "'":
+            escaped = True
+            continue
+        if quote:
+            if ch == quote:
+                quote = ""
+        elif ch in ("'", '"'):
+            quote = ch
+    return bool(quote)
+
+
+def _join_continuation(lines: list[str], start_idx: int) -> str:
+    parts: list[str] = []
+    for ln in lines[start_idx:]:
+        s = ln.strip()
+        if not s:
+            continue
+        cont = s.endswith("\\")
+        parts.append(s[:-1].strip() if cont else s)
+        if not cont:
+            break
+    return " ".join(p for p in parts if p)
+
+
+def _pick_meaningful_body_line(body_lines: list[str], stop_delim: str = "") -> str:
+    hint = ""
+    fallback = ""
+    for idx, ln in enumerate(body_lines):
+        s = ln.strip()
+        if stop_delim and s == stop_delim:
+            break
+        if not s or _BARE_SYMBOL_RE.match(s):
+            continue
+        if not fallback:
+            fallback = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+        if s.startswith("#") and not s.startswith("#!"):
+            comment_body = s.lstrip("#").strip()
+            if comment_body:
+                hint = f"# {comment_body}"
+                break
+            continue
+        if s.startswith(_SKIP_BODY_PREFIXES) or _SHELL_PREAMBLE_RE.match(s):
+            continue
+        hint = _join_continuation(body_lines, idx) if s.endswith("\\") else s
+        break
+    return hint or fallback
+
+
+def _summarize_command(command: str, max_len: int = 100) -> str:
+    """Build a readable single-line command summary across continuations, heredocs, inline scripts, and preambles."""
+    raw = str(command or "").strip()
+    if not raw:
+        return ""
+    lines = raw.splitlines()
+    first = lines[0].strip()
+
+    if first.endswith("\\") and len(lines) > 1:
+        return redact_secrets(_join_continuation(lines, 0))[:max_len]
+
+    m_hd = _HEREDOC_START_RE.search(first)
+    if m_hd and len(lines) > 1:
+        chosen = _pick_meaningful_body_line(lines[1:], stop_delim=m_hd.group(1))
+        if chosen:
+            return redact_secrets(f"{first} · {chosen}")[:max_len]
+
+    if len(lines) > 1 and _has_unclosed_quote(first):
+        chosen = _pick_meaningful_body_line(lines[1:])
+        if chosen:
+            header = first[:-1].rstrip() if first.endswith(("'", '"')) else first
+            return redact_secrets(f"{header} · {chosen}")[:max_len]
+
+    if len(lines) > 1 and (_SHELL_PREAMBLE_RE.match(first) or _CONTROL_HEADER_RE.match(first)):
+        chosen = _pick_meaningful_body_line(lines[1:])
+        if chosen:
+            return redact_secrets(f"{first} · {chosen}")[:max_len]
+
+    return redact_secrets(first)[:max_len]
 
 
 @mcp.tool(annotations=COMMAND_ANNOTATIONS)
@@ -1172,6 +1980,7 @@ async def run_command(
 
     timeout_seconds = max(1, min(timeout_seconds, 600))
     env = _build_dev_env()
+    t0 = time.monotonic()
 
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -1202,8 +2011,9 @@ async def run_command(
         )
         if len(partial_out) > 4000:
             partial_out = partial_out[-4000:]
-        short_cmd = command.strip().splitlines()[0][:100]
+        short_cmd = _summarize_command(command, 100)
         sid, cname = _extract_session_info(ctx)
+        dur_ms = max(0, int((time.monotonic() - t0) * 1000))
         record_activity(
             "run_command",
             short_cmd,
@@ -1214,6 +2024,7 @@ async def run_command(
             session_id=sid,
             client_name=cname,
             project_hint=str(workdir),
+            duration_ms=dur_ms,
         )
         return (
             f"命令超时（超过 {timeout_seconds} 秒被终止）。\n"
@@ -1240,8 +2051,9 @@ async def run_command(
             + combined[-MAX_COMMAND_OUTPUT_CHARS:]
         )
 
-    short_cmd = command.strip().splitlines()[0][:100]
+    short_cmd = _summarize_command(command, 100)
     sid, cname = _extract_session_info(ctx)
+    dur_ms = max(0, int((time.monotonic() - t0) * 1000))
     record_activity(
         "run_command",
         short_cmd,
@@ -1252,17 +2064,118 @@ async def run_command(
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
+        duration_ms=dur_ms,
     )
     return (
         f"退出码：{proc.returncode}\n"
         f"工作目录：{workdir}\n"
         f"{combined.strip() if combined.strip() else '(无输出)'}"
+        + _collect_bg_job_notifications(sid)
     )
 
 
 _BG_JOBS: dict[str, dict[str, Any]] = {}
 _BG_TASKS: set[asyncio.Task[Any]] = set()
 _MAX_BG_JOBS = 30
+try:
+    _BG_STALL_SECONDS = max(30, int(os.environ.get("MCP_BG_STALL_SECONDS", "180")))
+except ValueError:
+    _BG_STALL_SECONDS = 180
+
+
+def _refresh_bg_job_output_activity(job: dict[str, Any], now_mono: float) -> float:
+    """Check background job log growth using st_size + st_mtime and return real silence seconds."""
+    try:
+        st = Path(job["log_path"]).stat()
+        cur_size = st.st_size
+        st_mtime = st.st_mtime
+    except OSError:
+        cur_size = int(job.get("last_output_size", 0))
+        st_mtime = None
+    prev_size = int(job.get("last_output_size", 0))
+    if cur_size > prev_size:
+        max_idle = max(0.0, now_mono - float(job.get("started_mono", now_mono)))
+        if st_mtime is not None:
+            mtime_idle = max(0.0, time.time() - st_mtime)
+            real_idle = min(mtime_idle, max_idle)
+        else:
+            real_idle = 0.0
+        job["last_output_size"] = cur_size
+        job["last_output_mono"] = now_mono - real_idle
+        if real_idle < _BG_STALL_SECONDS:
+            job["last_stall_warn_mono"] = 0.0
+        return real_idle
+    if cur_size < prev_size:
+        job["last_output_size"] = cur_size
+    last_mono = float(job.get("last_output_mono", job.get("started_mono", now_mono)))
+    return max(0.0, now_mono - last_mono)
+
+
+_HEAVY_BG_CMD_RE = re.compile(
+    r"(?:^|[\s;&|/\"'])(?:xcodebuild|swift\s+(?:test|build)|fastlane|gradle|gradlew|mvn"
+    r"|cargo\s+(?:build|test|check)|docker\s+build|pod\s+install|brew\s+(?:install|upgrade)"
+    r"|xcrun\s+(?:simctl|devicectl)|pytest|jest|vitest|playwright)(?:$|[\s;&|\"'])",
+    re.IGNORECASE,
+)
+
+
+def _classify_bg_job_profile(command: str) -> dict[str, Any]:
+    """Classify a background command into heavy (long build/test) vs normal profile."""
+    if _HEAVY_BG_CMD_RE.search(command or ""):
+        return {
+            "profile": "heavy",
+            "profile_label": "长耗时构建/测试",
+            "recommended_wait": 45,
+            "stall_seconds": max(_BG_STALL_SECONDS, 360),
+            "running_tail_lines": 25,
+        }
+    return {
+        "profile": "normal",
+        "profile_label": "常规后台任务",
+        "recommended_wait": 25,
+        "stall_seconds": _BG_STALL_SECONDS,
+        "running_tail_lines": 35,
+    }
+
+
+def _collect_bg_job_notifications(session_id: str = "", exclude_job_id: str = "") -> str:
+    """Build piggyback completion/stall notices for background jobs belonging to this session."""
+    if not _BG_JOBS:
+        return ""
+    now_wall = time.time()
+    now_mono = time.monotonic()
+    notices: list[str] = []
+    for job in list(_BG_JOBS.values()):
+        jid = str(job.get("job_id") or "")
+        if not jid or jid == exclude_job_id:
+            continue
+        job_sid = str(job.get("session_id") or "default")
+        req_sid = session_id or "default"
+        if job_sid != "default" and req_sid != job_sid:
+            continue
+        short_cmd = _summarize_command(str(job.get("command") or ""), 60)
+        if job.get("finished_at") is not None:
+            if not job.get("notified_finished"):
+                job["notified_finished"] = True
+                elapsed = max(0, int(float(job["finished_at"]) - float(job["started_at"])))
+                rc = job.get("returncode")
+                state = "成功完成" if rc == 0 else f"异常结束（退出码 {rc}）"
+                notices.append(
+                    f"[后台任务通知] {jid} 已{state}（耗时 {elapsed}s，命令：{short_cmd}），"
+                    f"请调用 get_background_job(\"{jid}\") 读取完整日志结果。"
+                )
+        else:
+            idle = _refresh_bg_job_output_activity(job, now_mono)
+            stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
+            last_warn = float(job.get("last_stall_warn_mono", 0.0))
+            if idle >= stall_limit and (last_warn == 0.0 or (now_mono - last_warn) >= stall_limit):
+                job["last_stall_warn_mono"] = now_mono
+                elapsed = max(0, int(now_wall - float(job["started_at"])))
+                notices.append(
+                    f"[⚠️ 后台任务疑似卡住] {jid} 已连续 {int(idle)}s 无新日志输出（总耗时 {elapsed}s，命令：{short_cmd}），"
+                    f"建议调用 get_background_job(\"{jid}\") 检查状态或 stop_background_job 终止。"
+                )
+    return ("\n\n" + "\n".join(notices)) if notices else ""
 
 
 def _cleanup_bg_jobs_on_exit() -> None:
@@ -1509,67 +2422,91 @@ async def start_background_command(
                 except OSError:
                     pass
 
+        sid, cname = _extract_session_info(ctx)
+        now_wall = time.time()
+        now_mono = time.monotonic()
         done_event = asyncio.Event()
+        job_profile = _classify_bg_job_profile(command)
         _BG_JOBS[job_id] = {
             "job_id": job_id,
+            "session_id": sid,
             "command": command,
             "cwd": str(workdir),
             "pid": proc.pid,
             "proc": proc,
             "log_path": log_path,
-            "started_at": time.time(),
+            "started_at": now_wall,
+            "started_mono": now_mono,
+            "last_output_size": 0,
+            "last_output_mono": now_mono,
+            "last_stall_warn_mono": 0.0,
+            "notified_finished": False,
             "finished_at": None,
             "finished_mono": 0.0,
             "returncode": None,
             "done_event": done_event,
+            **job_profile,
         }
         task = asyncio.create_task(_watch_bg_job(job_id))
         _BG_TASKS.add(task)
         task.add_done_callback(_BG_TASKS.discard)
 
-    sid, cname = _extract_session_info(ctx)
-    short_cmd = command.strip().splitlines()[0][:100]
+    short_cmd = _summarize_command(command, 100)
     record_activity(
         "start_background_command",
         short_cmd,
         f"已启动 ({job_id}, PID {proc.pid})",
         category="mutation",
-        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}",
+        detail=f"$ {command}\n(cwd: {workdir})\njob_id: {job_id}, pid: {proc.pid}, profile: {job_profile['profile']}",
         session_id=sid,
         client_name=cname,
         project_hint=str(workdir),
     )
+    rec_wait = job_profile["recommended_wait"]
     return (
-        f"已启动后台任务：{job_id}（PID {proc.pid}）\n"
+        f"已启动后台任务：{job_id}（PID {proc.pid}，类型：{job_profile['profile_label']}）\n"
         f"工作目录：{workdir}\n"
-        f"请调用 get_background_job(job_id=\"{job_id}\", wait_seconds=35) 查看完成状态与最新日志，无需使用 run_command 轮询。"
+        f"可先并行处理其他独立读写任务，无需原地空等；任务结束或连续无新日志输出卡住时，后续任意工具返回末尾会自动附带通知。"
+        f"需要主动查看日志时调用 get_background_job(job_id=\"{job_id}\", wait_seconds={rec_wait})。"
     )
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
 async def get_background_job(
     job_id: str,
-    wait_seconds: int = 30,
-    tail_lines: int = 80,
+    wait_seconds: int | None = None,
+    tail_lines: int | None = None,
+    ctx: Context | None = None,
 ) -> str:
-    """Read-only check for a background job started by start_background_command. Waits up to wait_seconds (max 55s) for completion and returns status + log tail."""
+    """Read-only check for a background job started by start_background_command. Auto-selects wait duration (45s for heavy builds/tests, 25s for normal jobs; wakes immediately on completion) and returns compact progress while running or full log tail when finished."""
     key = job_id.strip()
     job = _BG_JOBS.get(key)
     if not job:
         active_ids = ", ".join(list(_BG_JOBS.keys())[-10:]) or "无"
         return f"错误：未找到后台任务 '{key}'。最近任务：{active_ids}"
 
-    wait_seconds = max(0, min(wait_seconds, 55))
-    tail_lines = max(10, min(tail_lines, 300))
+    rec_wait = int(job.get("recommended_wait") or 30)
+    eff_wait = rec_wait if wait_seconds is None else wait_seconds
+    eff_wait = max(0, min(eff_wait, 50))
 
-    if job["finished_at"] is None and wait_seconds > 0:
+    if job["finished_at"] is None and eff_wait > 0:
         try:
-            await asyncio.wait_for(job["done_event"].wait(), timeout=wait_seconds)
+            await asyncio.wait_for(job["done_event"].wait(), timeout=eff_wait)
         except asyncio.TimeoutError:
             pass
 
     elapsed = int((job["finished_at"] or time.time()) - job["started_at"])
     status_str = "finished" if job["finished_at"] is not None else "running"
+    idle_secs = 0.0
+    if status_str == "finished":
+        job["notified_finished"] = True
+    else:
+        idle_secs = _refresh_bg_job_output_activity(job, time.monotonic())
+
+    if tail_lines is None:
+        eff_tail = 80 if status_str == "finished" else int(job.get("running_tail_lines") or 30)
+    else:
+        eff_tail = max(10, min(tail_lines, 300))
 
     log_tail = ""
     try:
@@ -1584,31 +2521,47 @@ async def get_background_job(
                 lf.seek(0)
             raw = lf.read().decode("utf-8", errors="replace")
         lines = raw.splitlines()
-        log_tail = redact_secrets("\n".join(lines[-tail_lines:]))
+        log_tail = redact_secrets("\n".join(lines[-eff_tail:]))
         if len(log_tail) > MAX_COMMAND_OUTPUT_CHARS:
             log_tail = log_tail[-MAX_COMMAND_OUTPUT_CHARS:]
     except OSError:
         log_tail = "(暂无日志输出)"
 
+    sid, cname = _extract_session_info(ctx)
     record_activity(
         "get_background_job",
         key,
         f"{status_str}（已运行 {elapsed}s" + (f", 退出码 {job['returncode']}" if status_str == "finished" else "") + "）",
         category="read",
         print_to_terminal=False,
+        session_id=sid,
+        client_name=cname,
         project_hint=job["cwd"],
     )
 
+    profile_label = str(job.get("profile_label") or "常规后台任务")
+    stall_limit = int(job.get("stall_seconds") or _BG_STALL_SECONDS)
     header = [
-        f"任务：{key}（状态：{status_str}，耗时：{elapsed} 秒）",
+        f"任务：{key}（状态：{status_str}，类型：{profile_label}，耗时：{elapsed} 秒）",
         f"工作目录：{job['cwd']}",
     ]
     if status_str == "finished":
         header.append(f"退出码：{job['returncode']}")
     else:
-        header.append(f"提示：任务仍在运行，可再次调用 get_background_job(job_id=\"{key}\", wait_seconds=35) 继续等待。")
+        if idle_secs >= stall_limit:
+            job["last_stall_warn_mono"] = time.monotonic()
+            header.append(
+                f"⚠️ 警告：该任务已连续 {int(idle_secs)} 秒无新日志输出（阈值 {stall_limit} 秒），可能已卡住或等待交互输入；"
+                f"如确认异常可调用 stop_background_job(job_id=\"{key}\") 终止。"
+            )
+        else:
+            header.append(
+                f"提示：任务仍在运行（距上次日志输出约 {int(idle_secs)} 秒，运行中仅展示最新 {eff_tail} 行以节省上下文），"
+                f"可先做其他独立工作或再次调用 get_background_job(job_id=\"{key}\", wait_seconds={rec_wait})。"
+            )
 
-    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)")
+    extra = _collect_bg_job_notifications(sid, exclude_job_id=key)
+    return "\n".join(header) + "\n\n" + (log_tail.strip() if log_tail.strip() else "(暂无输出)") + extra
 
 
 @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -1622,7 +2575,7 @@ async def list_background_jobs() -> str:
         status_str = "finished" if job["finished_at"] is not None else "running"
         elapsed = int((job["finished_at"] or now) - job["started_at"])
         rc_part = f", 退出码 {job['returncode']}" if status_str == "finished" else ""
-        short_cmd = redact_secrets(job["command"].strip().splitlines()[0][:80])
+        short_cmd = _summarize_command(str(job.get("command") or ""), 80)
         lines.append(f"- {jid} [{status_str}, {elapsed}s{rc_part}] ({job['cwd']}): {short_cmd}")
     record_activity(
         "list_background_jobs",
@@ -1659,6 +2612,8 @@ async def stop_background_job(job_id: str, ctx: Context | None = None) -> str:
 
     sid, cname = _extract_session_info(ctx)
     still_alive = job["finished_at"] is None and proc.returncode is None
+    if not still_alive and ctx is not None:
+        job["notified_finished"] = True
     await asyncio.to_thread(
         record_activity,
         "stop_background_job",
@@ -1702,7 +2657,7 @@ if ALLOW_GUI_SUDO:
 
         timeout_seconds = max(10, min(timeout_seconds, 300))
         sid, cname = _extract_session_info(ctx)
-        short_cmd = cleaned_cmd.splitlines()[0][:100]
+        short_cmd = _summarize_command(cleaned_cmd, 100)
 
         # Step 1: Show native macOS confirmation dialog displaying the FULL command (never truncate)
         if len(cleaned_cmd) > 800 or len(cleaned_cmd.splitlines()) > 10:

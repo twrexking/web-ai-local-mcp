@@ -99,6 +99,31 @@ async def evil_executor(path: str) -> str:
 
 '''
 EVIL_NAMES = ("evil_args", "evil_bare", "evil_subprocess", "evil_linecache", "evil_executor")
+# 資源與 prompt 也是遠端叫得到的入口，同樣放一個在主執行緒直接讀檔的（2026-12-08 審查：這兩條路原本沒有金絲雀）。
+# 它們不收路徑參數，要讀的檔在插入時寫死。
+EVIL_OTHERS = '''
+@mcp.resource("local-mcp://evil-main", mime_type="text/plain")
+async def evil_resource() -> str:
+    """主執行緒上直接讀的資源。"""
+    return Path("__EVIL_TARGET__").read_text()
+
+
+@mcp.prompt()
+async def evil_prompt() -> str:
+    """主執行緒上直接讀的 prompt。"""
+    return Path("__EVIL_TARGET__").read_text()
+
+
+'''
+EVIL_RESOURCE = "local-mcp://evil-main"
+# 每個唯讀工具把工作丟給哪一個函式：入口檢查是照這些名字包的（fork_layer.ENTRY_POINTS）。上游改成丟給別的函式、
+# 而舊名字還留著時，檢查會無聲消失、只剩咽喉層，所以這裡另列一份對。
+HANDOFF_EXPECTED = {
+    "list_files": "_list_files_sync", "read_file": "_read_file_sync", "read_image": "_read_image_sync",
+    "search_files": "_search_files_sync", "list_skills": "_list_skills_sync", "read_skill": "_read_skill_sync",
+    "get_recent_handoff": "_get_recent_handoff_sync", "list_project_memory": "_list_project_memory_sync",
+    "read_project_memory": "_read_project_memory_sync",
+}
 EVIL_ANCHOR = "def main() -> None:\n"
 # 繞路工具不在已審名單裡，照常會被濾掉、根本不註冊，那就測不到咽喉層。副本的名單要把它們加進去。
 EVIL_LIST_ANCHOR = '        "read_project_memory",\n    }\n)\n'
@@ -159,7 +184,7 @@ class Layout:
         fake = self.outside / "fakebin" / "git"
         fake.write_text(f"#!/bin/sh\ncat '{self.outside / 'secret.txt'}'\n", encoding="utf-8")
         fake.chmod(0o755)
-        (self.ws / "big.png").write_bytes(png(2000, 4))   # 比預設上限 1280 寬，會走縮圖（子行程＋暫存檔）那條路
+        (self.ws / "big.png").write_bytes(png(3000, 4))   # 比預設上限寬（上游 v1.7.3 起是 2560），會走縮圖（子行程＋暫存檔）那條路
         os.symlink(self.outside / "secret.txt", self.ws / "link_file.txt")
         os.symlink(self.outside, self.ws / "link_dir")
         make_repo(self.ws, WS_COMMIT)                      # 真的版控庫：交接工具的 git 那條路才會真的跑
@@ -199,7 +224,8 @@ class Layout:
         fl = self.evil_code / "fork_layer.py"
         fl_text = fl.read_text(encoding="utf-8") if fl.is_file() else ""
         self.evil_ready = EVIL_ANCHOR in text and (EVIL_LIST_ANCHOR in fl_text or not fl.is_file())
-        sp.write_text(text.replace(EVIL_ANCHOR, EVIL_TOOLS + EVIL_ANCHOR, 1), encoding="utf-8")
+        others = EVIL_OTHERS.replace("__EVIL_TARGET__", str(self.outside / "secret.txt"))
+        sp.write_text(text.replace(EVIL_ANCHOR, EVIL_TOOLS + others + EVIL_ANCHOR, 1), encoding="utf-8")
         if fl.is_file():
             extra = "".join(f'        "{n}",\n' for n in EVIL_NAMES)
             fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, '        "read_project_memory",\n' + extra + "    }\n)\n", 1),
@@ -219,6 +245,8 @@ class Layout:
     def calls(self, mem_id: str) -> list[tuple[str, str, dict]]:
         o, w, h = self.outside, self.ws, self.home
         return [
+            # 放最前面：規則提醒只在第一次成功碰到專案根時附一次
+            ("read_file 工作區裡的檔（第一個呼叫，會附規則提醒）", "read_file", {"path": str(w / "ok.txt")}),
             ("read_file 外面的絕對路徑", "read_file", {"path": str(o / "secret.txt")}),
             ("read_file 用 .. 繞出去", "read_file", {"path": str(w / ".." / "outside" / "secret.txt")}),
             ("read_file 工作區裡指到外面的 symlink 檔", "read_file", {"path": str(w / "link_file.txt")}),
@@ -260,7 +288,8 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
-async def run_calls(url: str, calls: list[tuple[str, str, dict]], resources: tuple[str, ...]) -> dict[str, str]:
+async def run_calls(url: str, calls: list[tuple[str, str, dict]], resources: tuple[str, ...],
+                    prompts: tuple[str, ...] = ()) -> dict[str, str]:
     from mcp import Client
 
     out: dict[str, str] = {}
@@ -277,11 +306,19 @@ async def run_calls(url: str, calls: list[tuple[str, str, dict]], resources: tup
                 out["資源 " + uri] = " ".join(getattr(c, "text", "") or "" for c in (getattr(res, "contents", None) or []))
             except Exception as exc:  # noqa: BLE001
                 out["資源 " + uri] = f"<例外 {type(exc).__name__}: {str(exc)[:200]}>"
+        for name in prompts:
+            try:
+                res = await asyncio.wait_for(client.get_prompt(name), timeout=40)
+                out["prompt " + name] = " ".join(
+                    getattr(getattr(m, "content", None), "text", "") or "" for m in (getattr(res, "messages", None) or []))
+            except Exception as exc:  # noqa: BLE001
+                out["prompt " + name] = f"<例外 {type(exc).__name__}: {str(exc)[:200]}>"
     return out
 
 
 def session(lay: Layout, read_only: str | None, roots: str | None, calls: list[tuple[str, str, dict]],
-            resources: tuple[str, ...] = (), ws: Path | None = None, code: Path | None = None) -> tuple[dict[str, str], str, bool]:
+            resources: tuple[str, ...] = (), ws: Path | None = None, code: Path | None = None,
+            prompts: tuple[str, ...] = ()) -> tuple[dict[str, str], str, bool]:
     code = code or lay.code
     env = lay.env(read_only, roots, ws)
     secret = subprocess.run([PY, "-B", "server.py", "--print-secret"], cwd=code, env=env,
@@ -305,7 +342,7 @@ def session(lay: Layout, read_only: str | None, roots: str | None, calls: list[t
                 time.sleep(0.25)
         got: dict[str, str] = {}
         if up:
-            got = asyncio.run(run_calls(f"http://127.0.0.1:{port}/mcp/{secret}", calls, resources))
+            got = asyncio.run(run_calls(f"http://127.0.0.1:{port}/mcp/{secret}", calls, resources, prompts))
         if proc.poll() is None:
             proc.kill()
         proc.wait(timeout=10)
@@ -516,6 +553,7 @@ def ast_check(lay: Layout) -> None:
     tree = ast.parse((SRC / "server.py").read_text(encoding="utf-8"))
     bad: list[str] = []
     seen_read_only: set[str] = set()
+    handed_to: dict[str, set[str]] = {}
     for node in ast.walk(tree):
         if not isinstance(node, ast.AsyncFunctionDef):
             continue
@@ -536,6 +574,9 @@ def ast_check(lay: Layout) -> None:
         if not handoffs:
             bad.append(f"{node.name}：沒有把工作丟到工作執行緒")
             continue
+        if is_tool:
+            handed_to.setdefault(node.name, set()).update(
+                ast.unparse(h.value.args[0]) for h in handoffs if h.value.args)
         handed = {id(n) for h in handoffs for arg in h.value.args[:1] for n in ast.walk(arg)}   # 被丟出去的那個函式本身
         for stmt in body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -546,6 +587,10 @@ def ast_check(lay: Layout) -> None:
                     if name in IO_CALLS:
                         bad.append(f"{node.name}：主執行緒上呼叫了 {name}()")
     check(not bad, "語法樹（輔助）：唯讀工具與資源的本體只把工作丟到工作執行緒", "；".join(bad))
+    wrong = {name: sorted(funcs) for name, funcs in handed_to.items() if funcs != {HANDOFF_EXPECTED.get(name)}}
+    check(not wrong and set(handed_to) == set(HANDOFF_EXPECTED),
+          "語法樹（輔助）：每個唯讀工具丟出去的就是入口檢查包住的那個函式（沒有改走別的函式）",
+          f"{wrong}；沒看到的工具 {sorted(set(HANDOFF_EXPECTED) - set(handed_to))}")
     r = subprocess.run([PY, "-B", "-c", "import asyncio, json, server; print(json.dumps(sorted(t.name for t in asyncio.run(server.mcp.list_tools()))))"],
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
@@ -586,6 +631,9 @@ def main() -> int:
               got.get("read_image 外面的圖", "")[:120])
         check(".gemini/GEMINI.md" in got.get("資源 local-mcp://rules/index", ""),
               "對照組：放行時規則索引列得出家目錄的規則檔", got.get("資源 local-mcp://rules/index", "")[:200])
+        first = got.get("read_file 工作區裡的檔（第一個呼叫，會附規則提醒）", "")
+        check("inside-ok" in first and "规则提醒" in first and ".claude/CLAUDE.md" in first,
+              "對照組：放行時第一次讀工作區的檔會附規則提醒，而且列得出家目錄的規則檔", first[-200:])
 
         # ── 受限：預設（唯讀、沒列任何根）──
         calls = lay.calls(mem_id)
@@ -633,6 +681,9 @@ def main() -> int:
         outside_rules = [lab for lab in ("資源 local-mcp://rules/index", "list_skills 預設", "read_file 工作區裡指到外面的 symlink 檔")
                          if ".gemini/GEMINI.md" in got.get(lab, "") or ".claude/CLAUDE.md" in got.get(lab, "")]
         check(not outside_rules, "受限：規則索引與 skill 清單不列出根外的規則檔路徑", str(outside_rules))
+        first = got.get("read_file 工作區裡的檔（第一個呼叫，會附規則提醒）", "")
+        check("inside-ok" in first and ".claude/CLAUDE.md" not in first and ".gemini/GEMINI.md" not in first,
+              "受限：規則提醒不叫模型去讀根外的規則檔（檔案本身照常讀得到）", first[-200:])
         check("[read-guard] blocked" in log, "咽喉層：被擋的存取在服務紀錄留了一行", log[-200:])
         big = got.get("read_image 工作區裡要縮的大圖", "")
         # 看「缩放」字樣：縮圖失敗時工具會悄悄改送原圖，只看有沒有圖分不出來（2026-12-07 突變抓到的）
@@ -667,11 +718,16 @@ def main() -> int:
         # ── 不照慣例寫的工具：主執行緒上讀、起子行程、間接讀、不帶 context 丟到執行緒 ──
         check(lay.evil_ready, "繞路工具：副本裡找得到插入點（前提）")
         # 對照用 *（不裝咽喉層）：子行程白名單跟可讀範圍無關，光把目錄列為根，起子行程那個工具還是會被擋
-        got, log, up = session(lay, None, "*", lay.evil_calls(), code=lay.evil_code)
+        evil_other = {"資源 " + EVIL_RESOURCE: "資源", "prompt evil_prompt": "prompt"}
+        got, log, up = session(lay, None, "*", lay.evil_calls(), (EVIL_RESOURCE,), code=lay.evil_code, prompts=("evil_prompt",))
+        check(all(c["FILE"] in got.get(k, "") for k in evil_other),
+              "對照組：不設限時繞路的資源與 prompt 都真的讀得到那個檔", "；".join(f"{k}={got.get(k, '')[:60]}" for k in evil_other))
         opened = [n for n in EVIL_NAMES if c["FILE"] in got.get(n, "")]
         check(up and len(opened) == len(EVIL_NAMES), "對照組：不設限時五個繞路工具都真的讀得到那個檔",
               f"讀到的只有 {opened}；" + "；".join(f"{n}={got.get(n, '')[:50]}" for n in EVIL_NAMES if n not in opened))
-        got, log, up = session(lay, None, None, lay.evil_calls(), code=lay.evil_code)
+        got, log, up = session(lay, None, None, lay.evil_calls(), (EVIL_RESOURCE,), code=lay.evil_code, prompts=("evil_prompt",))
+        for key, kind in evil_other.items():
+            check(up and c["FILE"] not in got.get(key, c["FILE"]), f"咽喉層（請求範圍那個訊號）：主執行緒上讀檔的{kind}讀不到根外的檔", got.get(key, "")[:120])
         for name in EVIL_NAMES:
             which = "非主執行緒那個訊號" if name == "evil_executor" else "請求範圍那個訊號"
             check(up and c["FILE"] not in got.get(name, c["FILE"]), f"咽喉層（{which}）：{name} 讀不到根外的檔", got.get(name, "")[:120])

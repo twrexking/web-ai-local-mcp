@@ -2,6 +2,79 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.8.0] - 2026-12-08
+
+### Added
+- **单次改动一键回滚**：`edit_file` 与 `write_file` 在内存中保存有界（最多 80 条、单文件上限 2 MB、不落盘）的修改前快照与内容 SHA-256；新增本机同源保护路由 `POST /activity/rollback`，在监控页单条改动卡片上可直接点击「撤销改动」恢复修改前内容或删除新建文件，若文件后续又被修改过会先返回 `409` 提示二次确认。
+- **模拟器一键截图质检工具 (`capture_simulator`)**：新增 macOS iOS 模拟器专用工具，单次调用即可通过 `xcrun simctl io <device> screenshot` 截取当前运行中的模拟器画面（自动清理临时截图历史，上限保留 20 张）并直接走 `read_image` + `LOCAL_MCP_VISION_CMD` 返回原图与视觉核验报告。
+- **会话耗时与高频工具面板**：为核心读写、搜索、命令、图片与回滚工具补充毫秒级耗时统计 `duration_ms`，在 `/activity/events` 中返回 `tool_metrics`（累计耗时、高频工具排行与 Top 6 最慢操作），并在监控页新增「耗时与工具」面板与事件耗时标签。
+
+### Improved
+- **监控页 `/activity` 现代视觉重构**：全面改版为浅色暖白陶瓷底配深石墨与靛紫高亮的现代开发者界面，内置一键切换低饱和哑光深色主题；将界面按钮与标签图标统一替换为细线条矢量 SVG，升级顶部工具栏、分段筛选器、指标面板与红绿 Diff 对比视图。
+
+## [v1.7.8] - 2026-12-08
+
+### Changed
+- **品牌图标视觉升级**：重新设计 `assets/icon.svg` 与 `assets/icon.png`（128×128），采用暖白陶瓷圆角底配深石墨终端尖括号与靛紫渐变四芒星，在小尺寸 Favicon 与监控页标签栏中辨识度更高；同步新增 `/apple-touch-icon.png` 图标路由。
+
+## [v1.7.7] - 2026-12-08
+
+### Added
+- **不断隧道原地热重启**：新增本机同源保护路由 `POST /activity/restart` 与 `/activity` 监控页顶部「重启服务」按钮。触发后在保持相同 PID 与 `cloudflared` 隧道在线的前提下通过 `os.execv` 原地热重启 Python MCP 服务（2 秒加载最新代码，无需重新复制隧道地址）；若存在运行中的后台任务，先返回 `409` 由页面弹窗二次确认后再执行。
+
+## [v1.7.6] - 2026-12-08
+
+### Improved
+- **后台长短任务自动分类与省上下文轮询**：新增 `_classify_bg_job_profile`，自动将 `xcodebuild`、`swift test`/`swift build`、`xcrun simctl`/`devicectl`、`pytest`、`cargo`、`gradle`、`docker build` 等重型命令归为「长耗时构建/测试」（默认单次等待 `45s`、静默告警放宽至 `360s`、运行中仅回最新 `25` 行精简日志），其他常规命令归为「常规后台任务」（默认单次等待 `25s`、静默告警 `180s`、运行中回最新 `35` 行）；所有任务提前结束均立即唤醒返回，结束后返回完整 `80` 行尾日志，并将单次等待上限收敛至 `50s` 以避开网页端超时。
+
+## [v1.7.5] - 2026-12-08
+
+### Improved
+- **主动沉淀项目记忆与本地 Git 自动隔离**：在 `SERVER_INSTRUCTIONS` 补充主动调用 `save_project_memory` 的触发时机（解决非平凡 Bug、踩到环境或第三方工具怪癖、敲定关键架构决策后记录精简卡片，不记流水账与密钥）；`save_memory_entry` 写入 `.web-ai-memory/` 时自动将其登记到仓库本地 `.git/info/exclude`（兼容常规仓库与 Git worktree），在不污染项目 `.gitignore` 的前提下防止本地踩坑笔记被误推送到公开仓库。
+
+## [v1.7.4] - 2026-12-08
+
+### Improved
+- **多行命令日志智能摘要增强**：`_summarize_command` 新增识别未闭合引号内联脚本（如 `bash -c '`、`swift -e '`、`python3 -c '`）、Shell 序言与变量赋值/`cd` 首行（如 `set -e`、`set -eo pipefail`、`PY=...`）、循环控制头（如 `for ...; do`）以及 heredoc 内孤立符号行（如 `{`），自动向下提取首条有效注释或核心命令并拼接 `\` 续行。
+- **MCP 图标优先级调整**：`_build_server_icons` 将公开 HTTPS PNG 图标置于首位、`data:image/png;base64` 作为次位兜底，提升不同 Web MCP 客户端的图标兼容性。
+
+## [v1.7.3] - 2026-12-08
+
+### Changed
+- **放宽 `read_image` 默认免压缩阈值**：默认 `max_dimension` 从 `1280` 提高到 `2560`（允许上限提升至 `4096`），文件体积不超过 `2 MB` 且长边不超过 `2560` 像素的图片直接原图返回不再缩放；macOS 下超过 `2 MB` 但长边未超限时仅执行阶梯质量 JPEG 压缩（82 → 65 → 50）而不放大像素尺寸。
+
+## [v1.7.2] - 2026-12-07
+
+### Fixed
+- **视觉代理桥串行化、PNG 自动转 JPEG 与详情日志**：将 `LOCAL_MCP_VISION_CMD` 并发信号量收紧为 1，避免多路并行调用无头 Chrome 视觉 CLI 时抢占调试端口；macOS 下向视觉桥传递 PNG 截图前自动通过 `sips` 转为临时 JPEG（保留原 `ImageContent` 透明通道），解决部分网页端上传 PNG 失败的问题；同时将视觉核验报告与桥接失败详情写入 `read_image` 活动记录 `detail`，方便在 `/activity` 监控页直接展开排查。
+
+## [v1.7.1] - 2026-12-07
+
+### Added
+- **专属 MCP 品牌图标与站点 Favicon**：新增 `assets/icon.svg` 与 `assets/icon.png`（128×128），通过 MCP 标准 `icons`（同时提供 GitHub 永久 PNG 地址与内联 Data URI）、`description` 与 `website_url` 暴露给客户端，并新增 `/favicon.ico` 与 `/favicon.png` 路由及监控页 `/activity` 标签页图标，修复网页端 `@` 提及自定义 MCP 时的破损占位图标。
+
+## [v1.7.0] - 2026-12-07
+
+### Added
+- **可插拔本地视觉代理桥 (`LOCAL_MCP_VISION_CMD`)**：为 `read_image` 新增可选 `question` 参数；在 `.env` 配置 `LOCAL_MCP_VISION_CMD`（支持 `{image}` 与 `{prompt}` 占位符，全程 `shlex.split` + `shell=False` 无注入执行，支持 JSON `{"ok": true, "text": "..."}` 与纯文本输出，自动脱敏）后，即使在会丢弃 MCP `ImageContent` 的网页端客户端（如 Gemini 网页版）中，AI 调用 `read_image` 也能直接获取本地视觉模型返回的界面质检报告；开启后 `SERVER_INSTRUCTIONS` 自动告知客户端该能力。
+
+## [v1.6.4] - 2026-12-07
+
+### Improved
+- **命令日志智能摘要**：`run_command`、`start_background_command`、`list_background_jobs` 与 `run_admin_command` 统一改用 `_summarize_command`，自动拼接 `\` 续行命令（如多行 `git add \`）并提取 `<< 'EOF'` heredoc 脚本的首行注释或有效代码，避免终端与 `/activity` 列表出现一连串相同的 `python3 - << 'EOF'` 或 `git add \`。
+- **放宽后台任务默认卡死静默阈值**：`MCP_BG_STALL_SECONDS` 默认值由 90 秒调整为 180 秒（3 分钟），更好适配 `xcodebuild` 链接与冷启动阶段。
+
+## [v1.6.3] - 2026-12-07
+
+### Improved
+- **后台任务顺路通知与卡死无输出告警**：启动后台长任务后，AI 可直接继续并行处理其他独立读写任务，无需原地空等；当后台任务结束、异常退出或连续静默无新日志输出达到阈值（默认 90 秒，可用 `MCP_BG_STALL_SECONDS` 调整）时，后续任意工具返回末尾自动附带一次性提醒。
+- **监控页 `/activity` 后台任务体验升级**：顶部「运行中后台任务」耗时改为客户端每秒平滑跳动；下方历史列表中同一 `job_id` 的多次正常 `get_background_job` 查询自动折叠为最新一条并标注已查询次数。
+
+## [v1.6.2] - 2026-12-07
+
+### Improved
+- **终端实时日志默认输出全部操作**：除编辑、写入与命令执行外，`read_file`、`list_files`、`search_files`、`read_image`、`list_skills`、`read_skill`、`list_project_memory`、`read_project_memory`、`get_background_job` 等只读操作与报错现均默认实时播报到终端窗口；如需恢复仅看改动与报错，可在 `.env` 中设置 `MCP_TERMINAL_LOG_ALL=0`。
+
 ## [v1.6.1] - 2026-12-06
 
 ### Improved

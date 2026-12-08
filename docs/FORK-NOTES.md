@@ -2,14 +2,40 @@
 
 上游：`729-chazi/web-ai-local-mcp`。這裡只記 fork 自己加的東西，其餘看上游的 README。
 
-## 唯讀模式（2026-12-07）
+## 程式放在哪（2026-12-08 起）
 
-預設唯讀。唯讀時下面這些工具不註冊，網頁端的工具清單裡沒有，硬呼叫會回未知工具：
+fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 
-- `write_file`、`edit_file`
-- `run_command`、`start_background_command`、`stop_background_job`
-- `save_project_memory`
-- `run_admin_command`（就算開了 `MCP_ALLOW_GUI_SUDO` 也一樣）
+| 檔 | 內容 |
+|---|---|
+| `fork_layer.py` | 唯讀模式、已審工具名單、入口檢查、規則提醒的修正、啟動自檢、對上游幾條路由的處置 |
+| `read_guard.py` | 讀檔允許清單的咽喉層（audit hook） |
+| `safety.py` 檔尾 | 允許清單的判準 `is_within_read_roots()`（附加在上游檔的最後） |
+
+`server.py` 裡只有兩行是 fork 的（搜尋 `fork_layer`）：
+
+- **接點 A**，import 區之後：`MCPServer = fork_layer.guarded(MCPServer)`
+- **接點 B**，`def main()` 之前：`fork_layer.install(globals())`
+
+上游的 `mcp = MCPServer(...)`、每個 `@mcp.tool(...)`、每個 `@mcp.custom_route(...)` 都是上游原樣。
+`start.sh` 多了一段：從 `/health` 讀回存取模式來顯示，讀不到就不開隧道。`.env.example` 多了兩個設定的說明。
+
+搬之前 `server.py` 對上游的差異是 221 行、28 個區塊，試合併 14 筆上游提交有 3 處衝突；搬之後是 9 行，衝突 0。
+
+## 唯讀模式（2026-12-07；2026-12-08 改成名單制）
+
+預設唯讀。唯讀模式只註冊這九個工具，其餘的在網頁端的工具清單裡沒有，硬呼叫會回未知工具：
+
+`list_files`、`read_file`、`read_image`、`search_files`、`list_skills`、`read_skill`、`get_recent_handoff`、`list_project_memory`、`read_project_memory`
+
+一個工具要同時符合兩件事才會被註冊：上游把它標成唯讀，**而且**名字在 `fork_layer.py` 的 `READ_ONLY_TOOLS` 裡。
+名單上每一個都是讀過程式才列的。所以：
+
+- 寫檔、跑命令、存記憶的工具（`write_file`、`edit_file`、`run_command`、`start_background_command`、`stop_background_job`、`save_project_memory`、`run_admin_command`）不註冊，就算開了 `MCP_ALLOW_GUI_SUDO` 也一樣。
+- 上游之後新增的工具預設不出現，不管上游把它標成什麼。啟動時會印一行 `NEW tool(s) annotated read-only but not reviewed yet`，點名還沒看過的。
+- 讀過、決定不要的寫在 `READ_ONLY_EXCLUDED`，啟動時就不再提它。現在有三個：
+  - `get_background_job`、`list_background_jobs`：唯讀模式起不了背景工作，沒有東西可查。2026-12-08 之前這兩個有註冊（工具數從 11 變 9）。
+  - `capture_simulator`（上游 v1.7.x）：上游標成唯讀，實際會建目錄、刪舊截圖、起 `xcrun simctl`、寫 PNG。
 
 開關是環境變數 `MCP_READ_ONLY`，寫在 `.env`：
 
@@ -18,20 +44,29 @@
 | 沒設、空值、`1`、`true`、任何看不懂的值 | 唯讀 |
 | `0`、`false`、`no`、`off`（不分大小寫） | 可寫 |
 
-打錯字會落在唯讀那一側。判準只有 `server.py` 的 `_resolve_read_only()` 一處，`start.sh` 是從 `/health` 讀回來顯示的。
+打錯字會落在唯讀那一側。判準只有 `fork_layer.py` 的 `_resolve_read_only()` 一處，`start.sh` 是從 `/health` 讀回來顯示的。
 
 現在是哪個模式，看三個地方都行：啟動畫面的「存取模式」那一行、`mcp-server.log` 的 `Access mode:`、`curl http://127.0.0.1:8765/health` 的 `mode`。
 
+### 唯讀模式對上游其他功能的處置
+
+- **呼叫時再看一次名單**：啟動自檢只在起服務前跑一次，所以每次工具呼叫進來時還會再比對名單，不在名單上的一律當成未知工具（2026-12-08 審查：啟動之後才被塞進去的工具原本呼叫得到）。
+- **工具自己的描述與回覆**也是給模型看的文字：`read_image` 的描述在唯讀模式換成不提視覺命令的版本（`READ_ONLY_TOOL_DESCRIPTIONS`）；專案一筆記憶都沒有時，上游的回覆最後一句會叫模型用 `save_project_memory`，唯讀模式拿掉那一句（只動那個三行的空回覆，有記憶條目時原樣回）。
+- **給模型的指示與服務描述**：唯讀模式用 `fork_layer.read_only_instructions()` 自己的一份。上游的文字會叫模型主動存記憶、起背景命令、截模擬器畫面，那些工具唯讀模式都沒有。上游改指示時這一份不會自動跟上，`tools/upstream_check.py` 會提醒。
+- **`LOCAL_MCP_VISION_CMD`**（上游 v1.7.0：`read_image` 把圖交給一支本機命令去看）：唯讀模式忽略這個設定，啟動時印一行說明。那支命令通常是另一個雲端模型的命令列工具，等於把圖再送到別處。
+- **`/activity/rollback`**（監控頁的「撤銷改動」）：唯讀模式一律回 403。它能還原的只有 `write_file`、`edit_file` 留下的快照，唯讀模式本來就沒有。
+- **`/activity/restart`**（監控頁的「熱重啟」）：讀檔允許清單啟用時回 400，訊息請你重跑 `start.sh`。原因有兩個：重啟是在計時器執行緒上重新執行自己，咽喉層不准請求以外的執行緒起行程，按鈕會回「正在重啟」而實際沒動；另外見下一節。
+
+### 熱重啟不會重讀 `.env`
+
+`.env` 是 `start.sh` 讀進來、變成環境變數交給服務的，`server.py` 自己不讀。上游的熱重啟是原地重新執行，沿用舊的環境變數。
+所以改了 `.env`（換工作區、換 `MCP_READ_ROOTS`、切換唯讀）之後，**一定要 Control + C 再跑一次 `start.sh`**，網址會換、要重貼。可寫模式下熱重啟可用，但同樣只重載程式、不重讀設定。
+
 ### 唯讀沒有管到的
 
-- **讀檔沒有範圍限制。** 這個帳號讀得到的檔它都讀得到，內容會送到網頁 AI 的雲端。客戶資料目錄不要透過它讀。
-- 遮罩只比對 `.env.secrets` 裡列的值，不認證號、姓名、設定檔裡的帳密。
-- 沒有 `run_command` 之後，唯讀的命令（看版本歷史、全文搜尋）也跑不了。
-
-### 從上游合併之後
-
-上游新增會改東西的工具時，註冊要用 `@_mutating_tool(annotations=...)`，不要用 `@mcp.tool`。
-忘了換也不會漏：唯讀模式起服務前會列出所有工具，只要有一個沒標 `read_only_hint=True` 就拒絕啟動（結束碼 3，訊息點名是哪個）。看到那個訊息就是該換註冊方式的時候。
+- 遮罩只比對 `.env.secrets` 裡列的值，不認證號、姓名、設定檔裡的帳密。讀得到的檔裡有這些，就會送到網頁 AI 的雲端。
+- 沒有 `run_command` 之後，唯讀的命令（看版本歷史、全文搜尋以外的查詢）也跑不了。
+- 讀得到哪些檔由下一節的允許清單管；把 `MCP_READ_ROOTS` 設成 `*` 就等於沒有範圍限制。
 
 ## 工作區直接指到一個 repo 時也會提醒讀規則（2026-12-07）
 
@@ -43,7 +78,7 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 
 提醒只是一句話，模型讀不讀由它決定。`CLAUDE.md` 裡用 `@路徑` 引入的其他檔不會自動展開，要模型自己再去讀。
 
-測試 `tests/test_rule_reminder.py`（改之前的版本 6 格過 3 格）。
+測試 `tests/test_rule_reminder.py`（上游的版本 6 格過 3 格）。
 
 ## 讀檔允許清單（2026-12-07）
 
@@ -60,7 +95,8 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 
 ### 兩層
 
-1. **入口**：模型給路徑的工具先檢查，回一句「不在允許讀取的範圍內」。
+1. **入口**：模型給路徑的九個函式（`fork_layer.ENTRY_POINTS`）外面包一層檢查，不在範圍內就回一句「不在允許讀取的範圍內」，上游的程式不會被執行，活動紀錄記成 denied 並印在終端機上。
+   這層是照函式的名字包的。名字整個不見、或少了路徑參數時，唯讀模式會拒絕啟動；但上游若讓工具改走另一個新函式、舊名字還留著，啟動時看不出來，那個工具就只剩下面的咽喉層在擋（內容一樣讀不到，只是回的是上游的錯誤訊息、活動紀錄會記成 ok）。這種情況由測試抓：`test_read_roots.py` 有一格核對每個工具把工作丟給哪個函式。
 2. **咽喉**（`read_guard.py`）：在替遠端請求做事的期間，所有開檔、列目錄、開 sqlite、起子行程都會被檢查，不在範圍內就當成讀不到。skill、記憶、Antigravity 紀錄這些工具自己去掃家目錄的路徑靠這一層。被擋的每一次在 `mcp-server.log` 留一行 `[read-guard] blocked …`（只有路徑，沒有內容）。
 
 子行程只准兩種：`sips`（縮圖，路徑參數都要在範圍內）與 `git` 的兩條固定命令（看狀態、看最近五筆提交）。git 會自己往上找版控庫，所以還要求它找到的那個版控庫整個在範圍內，否則不跑。例如把 `~/.claude` 底下的記憶目錄列為根時，交接工具對那個目錄不會印 git 資訊，因為它所在的版控庫是整個 `~/.claude`。
@@ -74,6 +110,7 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 - **家目錄第一層的規則檔（`~/CLAUDE.md`、`~/AGENTS.md` 這類）列為根之後讀得到，但規則索引與規則提醒不會列它**：索引是靠列家目錄找這些檔的，而家目錄本身不在範圍內。`~/.claude/CLAUDE.md` 這種固定位置的不受影響。要讓它出現在索引裡就把它寫進 `LOCAL_MCP_RULE_FILES`。
 - **路徑的寫法跟根不一樣時會被拒**：大小寫不同，或中文以外帶重音的字用了另一種 Unicode 組合方式（NFC／NFD），即使檔案系統認得是同一個檔也會回「不在允許讀取的範圍內」。只會變嚴。
 - **改了工具呼叫 git 的方式**：不在那兩條固定命令裡就會被擋，log 會寫 `git arguments not in the fixed list`。要改 `read_guard.py` 的 `_GIT_ARGV`。
+- **圖要比 2560 像素寬或超過 2 MB 才會縮**（上游 v1.7.3 起；之前是 1280）。縮圖走 `sips` 與一個暫存檔，咽喉層有放行這兩樣。
 
 ### 沒有管到的
 
@@ -82,20 +119,55 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 - 不防本機上已經能寫檔的人（硬連結、把版控庫的設定指到別處）。版控庫這一項擋了兩種最直接的（`commondir`、寫在版控庫自己設定檔裡的 `core.worktree`），其餘沒擋：借用別處的物件（alternates）、設定檔再引入別的設定檔、`core.fsmonitor` 指定的程式。
 - Windows 沒測。
 
-### 從上游合併之後
+## 本機監控頁的路由（2026-12-08 查證）
 
-新的唯讀工具照慣例把檔案工作丟到工作執行緒（`asyncio.to_thread`）就好。就算沒照做，只要是經 MCP 的工具或資源呼叫進來的，咽喉層都管得到。`@mcp.custom_route` 加的 HTTP 端點不在保護範圍內，不要在那裡讀檔。
+`/activity`、`/activity/events`、`/activity/rename`、`/activity/bg-jobs/stop`、`/activity/reveal`、`/activity/rollback`、`/activity/restart` 都不帶密鑰，而 Cloudflare 隧道轉出去的是整個埠。擋住外面的是上游 `activity_monitor.is_local_only_request()`，它看三件事，任何一件不對就回 403：
 
-### 測試
+1. 請求帶了代理會加的標頭（`cf-connecting-ip`、`cf-ray`、`cf-visitor`、`x-forwarded-for`、`x-forwarded-host`、`x-real-ip`）。
+2. `Host` 不是 `127.0.0.1`／`localhost`／`[::1]`。
+3. 來源位址不是本機。
+
+POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` 或 `Sec-Fetch-Site` 表明是同一個網站發的。
+
+查證結果：
+
+- 2026-12-08 對正在跑的隧道網址各發一次 GET：`/health` 回 200（它本來就對外，只回狀態、模式與根的數目），`/activity` 與 `/activity/events` 回 403。服務紀錄裡這幾筆的來源位址都不是本機，所以第 3 件事在真的隧道上也成立。
+- `tests/test_local_only.py` 把上面每一件事單獨測一次（其餘維持乾淨），七條路由共 69 格。第 3 件事從本機發不出別的來源位址；間接看得到它在運作：把判準裡的 `x-forwarded-for` 拿掉，帶那個標頭的請求照樣是 403，因為服務把那個標頭當成來源位址，由第 3 件事接手擋下。
+- 沒驗的：標頭能不能經 Cloudflare 被外面的人拿掉或偽造成本機的樣子。Cloudflare 的邊緣節點會自己加上那幾個標頭、`Host` 是隧道的網域，這兩件事不由請求的人決定，是這個判準成立的前提；上面那次請求的結果跟這個前提一致。
+
+`/health` 不帶密鑰就讀得到，所以它只回數目，不回路徑。`@mcp.custom_route` 加的路由不在讀檔允許清單的保護範圍內，上游新增時要逐條讀（`tools/upstream_check.py` 會列出來）。
+
+## 從上游合併
+
+上游改得很勤（2026-12-05 到 12-08 四天 32 筆，`git log upstream/main --since=2026-12-05 --until=2026-12-09` 數的）。固定做法：
+
+1. `.venv/bin/python tools/upstream_check.py`。它會抓上游、試合併、列出要人讀的東西：新工具、新路由、新的子行程、指示文字有沒有改、fork 包裝的函式有沒有改。只讀，不合併。
+2. 用 merge，不 rebase（`main` 已經推到自己的遠端）：`git merge upstream/main`。
+3. `server.py` 有衝突，就是上游動到了兩個接點旁邊的行。兩邊的都留：上游的內容照收，接點那兩行放回原位（接點 A 要在 `mcp = MCPServer(` 之前，接點 B 要在所有函式定義之後、`def main()` 之前）。
+4. 照第 1 步列的逐項處理：
+   - 新工具：讀過，決定加進 `READ_ONLY_TOOLS` 還是 `READ_ONLY_EXCLUDED`。沒決定也不會出事，只是每次啟動會點名。
+   - 新路由：讀它讀不讀檔、改不改東西、有沒有先過 `is_local_only_request`。會改東西的加進 `fork_layer.route_refusal()`。
+   - 新的子行程：唯讀模式下會被咽喉層擋。要放行就改 `read_guard.py`，並補測試。
+   - 包裝的函式改了：看 `fork_layer.ENTRY_POINTS` 對應的那一列，路徑參數還叫原來的名字嗎。
+5. `tests/run-all.sh` 全綠才算合好，**合完一定要跑**。接點掉了或放錯位置、包裝的函式改名或少了參數、工具繞過註冊漏進來：這幾種測試會紅，真的重啟時唯讀模式也會拒絕啟動（結束碼 3，訊息點名是哪一項），`start.sh` 讀不到存取模式也不會開隧道。工具改走另一個函式（舊名字還在）這一種只有測試抓得到，啟動時不會擋。
+6. 重啟 `start.sh`，看啟動畫面：存取模式、可讀範圍、有沒有 `NEW tool(s)` 那一行。
+
+什麼時候合：要讓網頁 AI 審東西之前，或上游出了想要的功能；平常不用追，但間隔不要超過兩週，差太多時第 4 步要讀的東西會變多。
+
+## 測試
 
 ```bash
-.venv/bin/python tests/test_read_only.py
-.venv/bin/python tests/test_rule_reminder.py
-.venv/bin/python tests/test_read_roots.py
+tests/run-all.sh                                  # 四支一起跑，約半分鐘
+PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 worktree 裡跑
 ```
 
-`test_read_roots.py` 用金絲雀：在範圍外的檔、提交訊息、檔名裡放唯一字串，起真的服務把每個入口打一遍，回傳出現那些字串就是漏了。
+| 檔 | 驗什麼 |
+|---|---|
+| `test_read_only.py` | 唯讀開關各種值、工具恰好九個、指示與描述、啟動自檢（沒審過的工具、繞過註冊的工具、入口函式改名或少參數、兩個接點各自不見） |
+| `test_rule_reminder.py` | 工作區就是 repo 時的規則提醒、symlink 去重 |
+| `test_read_roots.py` | 允許清單：判準單元、咽喉層單元、金絲雀（起真的服務把每個入口打一遍，回傳出現範圍外的唯一字串就是漏了）、故意不照慣例寫的工具 |
+| `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下的 rollback／restart、`LOCAL_MCP_VISION_CMD` 不被執行 |
 
-會在暫存副本上起真的服務、用 MCP 用戶端連進去試寫檔與跑命令，不碰這裡的密鑰與設定。
-`SERVER_DIR=<另一棵原始碼>` 可以拿別的版本跑同一支（改動前的版本 21 格裡只有 7 格過）。
-驗不到的：Gemini 網頁端實際顯示的工具清單與權限畫面、Cloudflare 隧道那一段。
+都在暫存副本上起真的服務、用 MCP 用戶端連進去，不碰這裡的密鑰與設定。
+`SERVER_DIR=<另一棵原始碼>` 可以拿別的版本跑同一支。
+驗不到的：Gemini 網頁端實際顯示的工具清單與權限畫面、Cloudflare 隧道那一段（見上面「本機監控頁的路由」）、`start.sh` 整支（只單獨跑過讀 `/health` 決定要不要中止的那一段）。

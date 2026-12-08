@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""本機監控頁的路由（/activity 系列）只收直接來自本機的請求；以及唯讀模式對上游新功能的處置。fork 新增，2026-12-08。
+
+跑法：.venv/bin/python tests/test_local_only.py        結束碼 0＝全過、1＝有紅
+A/B ：SERVER_DIR=<另一棵原始碼目錄> 拿別的版本跑。
+
+為什麼要有這支：這些路由不帶密鑰，Cloudflare 隧道把整個埠轉出去，擋住外面的只有 activity_monitor 的
+is_local_only_request()。上游 v1.7.7 起其中兩條會寫檔（/activity/rollback）與重啟服務（/activity/restart）。
+
+驗什麼：
+  1. 本機限定（可寫模式起服務，這樣打到的是上游自己的判準，不是 fork 在唯讀模式加的那層）。
+     路由清單取自服務實際註冊的，不寫死：上游再加一條 /activity/… 時這裡自己會多出一組。
+     每個訊號單獨一格、其餘都維持乾淨：真的經隧道來的請求會同時帶好幾個訊號，一起測的話判準少掉一項也看不出來。
+     每條路由先打一次乾淨的本機請求當對照組（不是 403），否則「全都 403」分不出是擋對了還是路根本不通。
+  2. 可寫模式的熱重啟真的會換一個行程實例（上游功能，確認合併沒有弄壞）。
+  3. 唯讀模式：/activity/rollback 一律拒絕、/activity/restart 明講不支援而且服務沒有被重啟。
+  4. 唯讀模式不執行 LOCAL_MCP_VISION_CMD（用會留下檔案的假命令當金絲雀；可寫模式同一個設定會留下檔案當對照組）。
+
+驗不到的：
+  - 判準的第三個訊號「來源位址不是本機」：服務只綁 127.0.0.1，從這裡發不出別的來源位址。
+  - Cloudflare 實際加了哪些標頭、Host 長什麼樣：要對真的隧道網址打一次（2026-12-08 做過，記在 docs/FORK-NOTES.md）。
+"""
+from __future__ import annotations
+
+import asyncio
+import http.client
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_read_only as base  # noqa: E402  共用：做副本、乾淨的環境變數、找空埠、MCP 用戶端呼叫
+
+PY = sys.executable
+check = base.check
+
+FORBIDDEN_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-Ip")
+KNOWN_ROUTES = {"/activity", "/activity/events"}          # 從 2026-12-07 就在的兩條：清單取得到的前提
+
+
+def png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def request(port: int, method: str, path: str, headers: dict[str, str] | None = None, body: str | None = None,
+            host: str | None = None) -> tuple[int, str]:
+    """直接開 socket 送（不經任何代理），Host 可以自己指定。連不上回 (0, 例外)。"""
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host or f"127.0.0.1:{port}")
+        data = body.encode("utf-8") if body is not None else None
+        for key, value in (headers or {}).items():
+            conn.putheader(key, value)
+        if data is not None:
+            conn.putheader("Content-Length", str(len(data)))
+        conn.endheaders(data)
+        resp = conn.getresponse()
+        text = resp.read().decode("utf-8", "replace")
+        conn.close()
+        return resp.status, text
+    except Exception as exc:  # noqa: BLE001
+        return 0, f"{type(exc).__name__}: {exc}"
+
+
+def clean_post_headers(port: int) -> dict[str, str]:
+    return {"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}", "Sec-Fetch-Site": "same-origin"}
+
+
+def health(port: int) -> dict:
+    status, text = request(port, "GET", "/health")
+    try:
+        return json.loads(text) if status == 200 else {}
+    except ValueError:
+        return {}
+
+
+def start(code_dir: Path, workspace: Path, read_only: str | None, extra: dict[str, str] | None = None) -> tuple[subprocess.Popen, int, str]:
+    env = base.base_env(workspace, read_only)
+    env.pop("LOCAL_MCP_VISION_CMD", None)
+    env.update(extra or {})
+    secret = subprocess.run([PY, "-B", "server.py", "--print-secret"], cwd=code_dir, env=env,
+                            capture_output=True, text=True, timeout=60).stdout.strip()
+    port = base.free_port()
+    log = code_dir / f"server-{port}.out"
+    fh = open(log, "w", encoding="utf-8")
+    proc = subprocess.Popen([PY, "-B", "server.py", "--host", "127.0.0.1", "--port", str(port)], cwd=code_dir, env=env,
+                            stdout=fh, stderr=subprocess.STDOUT)
+    fh.close()
+    base._procs.append(proc)
+    for _ in range(80):
+        if proc.poll() is not None or health(port):
+            break
+        time.sleep(0.25)
+    return proc, port, secret
+
+
+def stop(proc: subprocess.Popen, code_dir: Path, port: int) -> str:
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        return (code_dir / f"server-{port}.out").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def registered_routes(code_dir: Path, workspace: Path) -> list[tuple[str, bool]]:
+    """服務實際註冊的自訂路由：[(路徑, 是不是 POST)]。"""
+    prog = ("import json, server\n"
+            "print(json.dumps([[r.path, sorted(r.methods or [])] for r in server.mcp._custom_starlette_routes]))\n")
+    r = subprocess.run([PY, "-B", "-c", prog], cwd=code_dir, env=base.base_env(workspace, "0"),
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not r.stdout.strip():
+        return []
+    return [(path, "POST" in methods) for path, methods in json.loads(r.stdout.strip().splitlines()[-1])]
+
+
+def local_only(port: int, routes: list[tuple[str, bool]]) -> None:
+    restart_last = sorted(routes, key=lambda item: item[0] == "/activity/restart")
+    for path, is_post in restart_last:
+        if path == "/activity/restart":
+            continue        # 乾淨的請求會真的重啟服務，放到最後單獨做（hot_restart）
+        method = "POST" if is_post else "GET"
+        status, text = request(port, method, path, clean_post_headers(port) if is_post else None, "{}" if is_post else None)
+        check(status not in (0, 403), f"對照組：{method} {path} 乾淨的本機請求不是 403（這條路是通的）", f"{status} {text[:80]}")
+    for path, is_post in routes:
+        method = "POST" if is_post else "GET"
+        body = "{}" if is_post else None
+
+        def hit(label: str, headers: dict[str, str], host: str | None = None) -> None:
+            status, text = request(port, method, path, headers, body, host)
+            check(status == 403, f"本機限定：{method} {path} {label} → 403", f"{status} {text[:80]}")
+
+        clean = clean_post_headers(port) if is_post else {}
+        for name in FORBIDDEN_HEADERS:
+            hit(f"只多帶 {name}", clean | {name: "203.0.113.9"})
+        hit("只把 Host 換成隧道網域", clean, host="example-tunnel.trycloudflare.com")
+        if is_post:
+            hit("沒有 Origin 也沒有 Sec-Fetch-Site", {"Content-Type": "application/json"})
+            hit("Content-Type 不是 application/json", clean | {"Content-Type": "text/plain"})
+            hit("Origin 是別的網站", clean | {"Origin": "http://evil.example"})
+            hit("Sec-Fetch-Site 是 cross-site", clean | {"Sec-Fetch-Site": "cross-site"})
+
+
+def hot_restart(port: int, proc: subprocess.Popen) -> None:
+    before = health(port).get("boot_id")
+    if before is None:
+        check(True, "熱重啟：這個版本沒有（/health 沒有 boot_id），略過")
+        return
+    status, text = request(port, "POST", "/activity/restart", clean_post_headers(port), "{}")
+    after = before
+    for _ in range(80):
+        time.sleep(0.25)
+        after = health(port).get("boot_id", after)
+        if after != before:
+            break
+    check(status == 200 and after != before and proc.poll() is None,
+          "可寫模式：乾淨的本機請求觸發熱重啟，服務換了一個實例（上游功能沒被合併弄壞）", f"{status} {text[:80]} {before}→{after}")
+
+
+def read_only_routes(code: Path, ws: Path) -> None:
+    proc, port, _secret = start(code, ws, None)
+    info = health(port)
+    check(info.get("mode") == "read-only" and info.get("read_roots") == 1 and info.get("status") == "ok",
+          "唯讀：/health 有 fork 補的 mode、read_roots，上游原本的欄位也還在", str(info))
+    victim = ws / "victim.txt"
+    victim.write_text("keep\n", encoding="utf-8")
+    statuses = []
+    for event_id in (1, 2, 9999):
+        for force in (False, True):
+            status, text = request(port, "POST", "/activity/rollback", clean_post_headers(port),
+                                   json.dumps({"event_id": event_id, "force": force}))
+            statuses.append((status, "read_only" in text))
+    check(all(s == (403, True) for s in statuses) and victim.read_text(encoding="utf-8") == "keep\n",
+          "唯讀：/activity/rollback 對任何編號都拒絕（403、講明是唯讀），工作區的檔沒被動到", str(statuses))
+    before = info.get("boot_id")
+    status, text = request(port, "POST", "/activity/restart", clean_post_headers(port), "{}")
+    time.sleep(1.5)
+    after = health(port)
+    check(status == 400 and "start.sh" in text and proc.poll() is None and after.get("boot_id") == before
+          and after.get("mode") == "read-only",
+          "唯讀：/activity/restart 明講不支援並指向 start.sh，服務沒有被重啟、仍是唯讀", f"{status} {text[:100]} {before}→{after.get('boot_id')}")
+    log = stop(proc, code, port)
+    check("os.execv" not in log, "唯讀：服務紀錄裡沒有重啟失敗的訊息（請求在進到重啟之前就被擋下）", log[-200:])
+
+
+def vision_command(code: Path, ws: Path, base_dir: Path) -> None:
+    marker = base_dir / "vision-ran.txt"
+    script = base_dir / "fake-vision"
+    script.write_text(f"#!/bin/sh\necho ran >> '{marker}'\necho 'VISION-CANARY-OUTPUT'\n", encoding="utf-8")
+    script.chmod(0o755)
+    (ws / "pic.png").write_bytes(png(8, 8))
+    extra = {"LOCAL_MCP_VISION_CMD": f"{script} {{image}}"}
+    args = {"path": str(ws / "pic.png")}
+
+    proc, port, secret = start(code, ws, "0", extra)
+    _names, ok, text = asyncio.run(base.call(f"http://127.0.0.1:{port}/mcp/{secret}", "read_image", args))
+    stop(proc, code, port)
+    check(ok and marker.exists() and "VISION-CANARY-OUTPUT" in text,
+          "對照組：可寫模式設了 LOCAL_MCP_VISION_CMD，read_image 真的執行了那支命令（金絲雀是活的）", f"ok={ok} ran={marker.exists()} {text[:120]}")
+    marker.unlink(missing_ok=True)
+
+    proc, port, secret = start(code, ws, None, extra)
+    _names, ok, text = asyncio.run(base.call(f"http://127.0.0.1:{port}/mcp/{secret}", "read_image", args))
+    log = stop(proc, code, port)
+    check(ok and not marker.exists() and "VISION-CANARY-OUTPUT" not in text,
+          "唯讀：設了 LOCAL_MCP_VISION_CMD 也不執行（沒有留下檔案、回傳裡沒有它的輸出），圖照常讀得到", f"ok={ok} ran={marker.exists()} {text[:120]}")
+    check("LOCAL_MCP_VISION_CMD is set but ignored in read-only mode" in log, "唯讀：啟動時講明那個設定被忽略", log[-300:])
+
+    # 上面那格有兩層在擋（設定被拿掉、咽喉層不准起別的行程）。MCP_READ_ROOTS=* 時沒有咽喉層，只剩第一層。
+    proc, port, secret = start(code, ws, None, extra | {"MCP_READ_ROOTS": "*"})
+    _names, ok, text = asyncio.run(base.call(f"http://127.0.0.1:{port}/mcp/{secret}", "read_image", args))
+    stop(proc, code, port)
+    check(ok and not marker.exists() and "VISION-CANARY-OUTPUT" not in text,
+          "唯讀、不限讀取範圍（沒有咽喉層）：LOCAL_MCP_VISION_CMD 一樣不執行", f"ok={ok} ran={marker.exists()} {text[:120]}")
+
+
+def main() -> int:
+    base_dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="mcp-localonly-")))
+    ws = base_dir / "ws"
+    ws.mkdir()
+    code = base.make_copy(base_dir / "code")
+    print(f"受測原始碼：{base.SRC}（副本 {code}）", flush=True)
+    try:
+        routes = [(p, post) for p, post in registered_routes(code, ws) if p.startswith("/activity")]
+        check(KNOWN_ROUTES <= {p for p, _ in routes}, "前提：取得到服務實際註冊的 /activity 路由清單", str(routes))
+        print(f"路由 {len(routes)} 條：" + "、".join(("POST " if post else "GET ") + p for p, post in routes), flush=True)
+
+        proc, port, _secret = start(code, ws, "0")
+        check(health(port).get("mode") == "read-write", "前提：可寫模式的服務起得來", str(health(port)))
+        local_only(port, routes)
+        if any(p == "/activity/restart" for p, _ in routes):
+            hot_restart(port, proc)
+        stop(proc, code, port)
+
+        if any(p == "/activity/rollback" for p, _ in routes):
+            read_only_routes(code, ws)
+        vision_command(code, ws, base_dir)
+    finally:
+        for p in base._procs:
+            if p.poll() is None:
+                p.kill()
+        shutil.rmtree(base_dir, ignore_errors=True)
+
+    bad = [r for r in base._results if not r[0]]
+    print(f"\ntest_local_only.py: {len(base._results) - len(bad)}/{len(base._results)} 通過")
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

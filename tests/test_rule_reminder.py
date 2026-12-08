@@ -69,6 +69,9 @@ def main() -> int:
 
         got = ask(parent, repo / "sub" / "a.txt", home)
         check(got["root"] == str(repo), "工作區是母目錄：照舊判成底下那個 repo（原本的行為不變）", str(got["root"]))
+        # 這個情境下「找專案根」會沿路看每層有沒有規則檔；那一步若也被算進去重，真正列提醒時規則檔就全被當成列過了
+        n = got["reminder"].count(str(repo) + "/")
+        check(n == 1, "工作區是母目錄：提醒照樣列出那個 repo 的規則檔，而且只列一次", f"列了 {n} 次：{got['reminder'][:300]}")
 
         got = ask(plain, plain / "sub" / "b.txt", home)
         check(got["root"] is None and got["reminder"] == "", "工作區不是 repo 也沒有規則檔：不提醒（不把任何目錄都當專案）", str(got))

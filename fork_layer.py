@@ -87,8 +87,18 @@ READ_ONLY_EXCLUDED = frozenset(
         # nothing can start a background job in read-only mode, so there is never one to query
         "get_background_job",
         "list_background_jobs",
+        # upstream v1.7.x: annotated read-only, but it creates a directory, deletes old screenshots, runs
+        # `xcrun simctl` and writes a PNG (read_guard would refuse the xcrun call anyway)
+        "capture_simulator",
     }
 )
+
+# Tool descriptions are text for the model too. Upstream's read_image description advertises
+# LOCAL_MCP_VISION_CMD, which read-only mode ignores.
+READ_ONLY_TOOL_DESCRIPTIONS = {
+    "read_image": "Read a local image (PNG/JPG/WebP/GIF) inside the allowed folders and return standard MCP "
+    "ImageContent. Note: some web clients strip ImageContent blocks and only deliver the text part to the model.",
+}
 
 READ_ONLY_DESCRIPTION = "唯讀：讀取本機允許範圍內的檔案、skill 與專案記憶；不寫檔、不執行命令、不存記憶。"
 
@@ -99,6 +109,27 @@ VISION_CMD_DROPPED = False
 if READ_ONLY and os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
     os.environ.pop("LOCAL_MCP_VISION_CMD", None)
     VISION_CMD_DROPPED = True
+
+# Local-only HTTP routes of the /activity page that change things. They sit behind upstream's
+# is_local_only_request(); in read-only mode they are switched off as well, so that check is not the only
+# thing between the tunnel and a write.
+#   /activity/rollback  writes a file back to an earlier content, or deletes it. Its snapshots only come from
+#                       write_file / edit_file, which do not exist in read-only mode, so nothing is lost.
+#   /activity/restart   re-executes the server from a timer thread. read_guard refuses a process launch from
+#                       any non-main thread, so the button would answer "restarting" and nothing would happen.
+#                       It would not re-read .env either (start.sh loads it). Say so instead.
+def route_refusal(path: str) -> tuple[int, dict[str, Any]] | None:
+    if path == "/activity/rollback" and READ_ONLY:
+        return 403, {"ok": False, "error": "read_only", "message": "唯讀模式不支援撤銷改動（這個模式本來就沒有寫入工具）。"}
+    if path == "/activity/restart" and READ_GUARD_ACTIVE:
+        return 400, {
+            "ok": False,
+            "error": "read_only",
+            "message": "唯讀模式（讀檔允許清單啟用中）不支援熱重啟：請在終端機按 Control + C 後重新執行 start.sh。"
+            "改過 .env 也一樣要這樣做，熱重啟不會重讀 .env。",
+        }
+    return None
+
 
 SKIPPED_TOOLS: list[tuple[str, str]] = []
 INSTALL_PROBLEMS: list[str] = []
@@ -178,12 +209,21 @@ def guarded(base: type) -> type:
                 if reason:
                     SKIPPED_TOOLS.append((str(name), reason))
                     return None
+                if str(name) in READ_ONLY_TOOL_DESCRIPTIONS:
+                    bound.arguments["description"] = READ_ONLY_TOOL_DESCRIPTIONS[str(name)]
+                    return super().add_tool(*bound.args[1:], **bound.kwargs)
             return super().add_tool(*args, **kwargs)
 
         # Every tool, resource and prompt call passes through these three methods (the SDK's request handlers
         # call them by name), so this is the one place that marks "serving a remote request" for read_guard.
         # It covers file work a tool does on the main thread as well as on worker threads.
         async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            if READ_ONLY:
+                # The list is checked again at call time: the startup self-check runs once, and a tool put
+                # into the tool manager after that would otherwise be callable (2026-12-08 review).
+                name = args[0] if args else kwargs.get("name")
+                if name not in READ_ONLY_TOOLS:
+                    raise ValueError(f"Unknown tool: {name}")
             with read_guard.request_scope():
                 return await super().call_tool(*args, **kwargs)
 
@@ -197,6 +237,19 @@ def guarded(base: type) -> type:
 
         def custom_route(self, path: str, *args: Any, **kwargs: Any) -> Callable[[Any], Any]:
             register = super().custom_route(path, *args, **kwargs)
+            refusal = route_refusal(path)
+            if refusal is not None:
+                status_code, body = refusal
+
+                def refuse(func: Callable[..., Any]) -> Callable[..., Any]:
+                    @functools.wraps(func)
+                    async def refused(_request: Any) -> Any:
+                        return JSONResponse(body, status_code=status_code)
+
+                    register(refused)
+                    return func
+
+                return refuse
             if path != "/health":
                 return register
 
@@ -334,6 +387,18 @@ def _skill_key_as_path(key: str) -> Path | None:
     return candidate if candidate.is_absolute() else DEFAULT_WORKSPACE / candidate
 
 
+def _without_save_hint(result: Any) -> Any:
+    """When a project has no memory at all, upstream's three-line reply ends with "use save_project_memory to
+    record the first one". That tool does not exist in read-only mode. Only that short reply is touched, so a
+    memory entry that happens to mention the tool name is never hidden."""
+    if not isinstance(result, str) or "save_project_memory" not in result:
+        return result
+    lines = result.splitlines()
+    if len(lines) > 3:
+        return result
+    return "\n".join(line for line in lines if "save_project_memory" not in line)
+
+
 def _wrap_entry(ns: dict[str, Any], name: str, action: str, param: str, as_image: bool) -> None:
     original = ns.get(name)
     if not callable(original):
@@ -364,7 +429,10 @@ def _wrap_entry(ns: dict[str, Any], name: str, action: str, param: str, as_image
                 denied = read_denied(target, action)
                 if denied:
                     return [TextContent(type="text", text=denied)] if as_image else denied
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        if READ_ONLY and name == "_list_project_memory_sync":
+            result = _without_save_hint(result)
+        return result
 
     ns[name] = checked
 
