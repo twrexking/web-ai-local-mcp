@@ -185,12 +185,50 @@ def journey(root: Path) -> None:
     check(swapped and info.get("read_roots") == 1 and DENY in b.reads(bb / "b.txt"),
           "刪掉的設定真的收回：只剩工作區，原本的根讀不到了", f"{info} {b.reads(bb / 'b.txt')[:80]}")
 
+    # ── 確認綁在伺服器端：沒回過 409 的那一份，帶 force 也不套用 ──
+    b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS=str(a))
+    status, body, swapped = b.restart(force=True)
+    check(status == 409 and not swapped and b.health().get("read_roots") == 1 and str(a) in str(body.get("message", "")),
+          "沒看過確認文字就直接帶 force：照樣回 409、不套用", f"{status} {body} swapped={swapped}")
+    b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS="*")
+    status, body, swapped = b.restart(force=True)
+    check(status == 409 and not swapped and "不限制" in str(body.get("message", "")) and b.health().get("read_roots") == 1,
+          "確認框開著時 .env 又被改成別的：帶 force 再回一次 409，文字是新的那一份，沒有套用", f"{status} {body} swapped={swapped}")
+    b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS=str(a))
+    status, body, swapped = b.restart(force=True)
+    check(status == 409 and not swapped, "改回前一份：伺服器記得的是最後回的那一份，還是要再確認", f"{status} {body}")
+    status, body, swapped = b.restart(force=True)
+    check(status == 200 and swapped and b.health().get("read_roots") == 2 and "CANARY-A" in b.reads(a / "a.txt"),
+          "跟剛剛回 409 的是同一份：帶 force 套用", f"{status} {body} {b.health()}")
+
+    # ── 只改了模式、工作區、讀取範圍以外的設定：一樣要確認，文字列出鍵名 ──
+    b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS=str(a), MCP_TERMINAL_LOG_ALL="1")
+    status, body, swapped = b.restart()
+    msg = str(body.get("message", ""))
+    check(status == 409 and not swapped and "MCP_TERMINAL_LOG_ALL" in msg and "變寬" not in msg,
+          "只改其他設定：回 409，文字列出改了哪個鍵，沒有「變寬」", f"{status} {body}")
+
+    b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS=str(a), MCP_TERMINAL_LOG_ALL="0")
+    status, body2, swapped = b.restart(force=True)
+    check(status == 409 and not swapped and body2.get("message") == body.get("message"),
+          "確認文字一模一樣、但值不同的另一份 .env：帶 force 不套用，再確認一次（確認綁的是整份設定，不是那段文字）", f"{status} {body2}")
+
     # ── 不能用熱重啟套用的變更 ──
     def blocked(label: str, must: str) -> None:
         status, body, swapped = b.restart(force=True)
         text = str(body.get("message", ""))
         check(status == 400 and not swapped and must in text and "start.sh" in text and b.proc.poll() is None,
               f"{label}：回 400、請重跑 start.sh、服務沒動", f"{status} {body} swapped={swapped}")
+
+    b.env_file.write_bytes(f"LOCAL_MCP_WORKSPACE={ws}\nMCP_READ_ROOTS={a}\nODD=a".encode() + b"\x00b\n")
+    blocked(".env 裡有 NUL 位元組", ".env")
+    b.env_file.write_bytes(f"LOCAL_MCP_WORKSPACE={ws}\nMCP_READ_ROOTS={a}\nODD=".encode() + b"\xff\xfeZ\n")
+    blocked(".env 不是 UTF-8", ".env")
+    b.write_env(LOCAL_MCP_WORKSPACE=ws)
+    status, body, swapped = b.restart()
+    check(status == 409 and not swapped, "把 .env 改正之後：按鈕恢復正常（先確認），沒有卡在「已在重啟中」", f"{status} {body}")
+    status, body, swapped = b.restart(force=True)
+    check(status == 200 and swapped and b.health().get("read_roots") == 1, "改正後確認：真的換了實例、新設定生效", f"{status} {body} {b.health()}")
 
     b.write_env(LOCAL_MCP_WORKSPACE=ws, MCP_PORT="1")
     blocked("改了 MCP_PORT", "MCP_PORT")
@@ -266,10 +304,10 @@ def journey(root: Path) -> None:
     script.chmod(0o755)
     (b.ws / "pic.png").write_bytes(lo.png(8, 8))
     b.write_env(LOCAL_MCP_WORKSPACE=ws, LOCAL_MCP_VISION_CMD=f"{script} {{image}}")
-    status, body, swapped = b.restart(force=True)
+    status, body, swapped = b.restart()
     _, text = b.call("read_image", {"path": str(b.ws / "pic.png")})
-    check(swapped and not marker.exists() and "VISION-OUT" not in text,
-          "唯讀模式：.env 新加的視覺命令，重啟後 read_image 不會執行它", f"{status} ran={marker.exists()} {text[:100]}")
+    check(status == 200 and swapped and not marker.exists() and "VISION-OUT" not in text,
+          "唯讀模式：.env 新加的視覺命令不算變更（不必確認），重啟後 read_image 不會執行它", f"{status} {body} ran={marker.exists()} {text[:100]}")
     b.stop()
 
 
@@ -317,17 +355,90 @@ def env_restored_when_exec_fails(root: Path) -> None:
     check(got.get("after") is None and got.get("old_back") == "x" and got.get("pending") is None,
           "重啟函式：exec 沒成功時環境換回原樣，待套用的那份也清掉", str(got))
 
+    # 咽喉層的放行只在「重啟函式正在呼叫上游那一段、而且是那一條執行緒」打開
+    prog = (
+        "import json, os, sys, threading, server, fork_layer\n"
+        "seen = {'before': fork_layer._restart_exec_allowed()}\n"
+        "def fake(path, argv):\n"
+        "    seen['inside'] = fork_layer._restart_exec_allowed()\n"
+        "    t = threading.Thread(target=lambda: seen.__setitem__('other_thread', fork_layer._restart_exec_allowed())); t.start(); t.join()\n"
+        "    raise OSError('exec refused for the test')\n"
+        "os.execv = fake\n"
+        "server._perform_hot_restart()\n"
+        "seen['after'] = fork_layer._restart_exec_allowed()\n"
+        "print(json.dumps(seen))\n"
+    )
+    r = subprocess.run([PY, "-B", "-c", prog], cwd=code, env=base.base_env(ws, None), capture_output=True, text=True, timeout=60)
+    try:
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        got = {"error": r.stderr[-300:]}
+    check(got == {"before": False, "inside": True, "other_thread": False, "after": False},
+          "重啟函式：咽喉層的放行只在呼叫上游重啟的那一段、那一條執行緒打開，前後與別的執行緒都是關的", str(got))
+
+    # 換環境這一步自己失敗（值裡有 NUL）：環境還原、上游的「重啟中」旗標放掉、不往外拋
+    prog = (
+        "import json, os, sys, server, fork_layer\n"
+        "called = []\n"
+        "os.execv = lambda path, argv: called.append(1)\n"
+        "os.environ['OLD_ONLY'] = 'x'\n"
+        "before = dict(os.environ)\n"
+        "new = dict(os.environ); new.pop('OLD_ONLY'); new['AAA_FIRST'] = 'ok'; new['ZZZ_BAD'] = 'a' + chr(0) + 'b'\n"
+        "fork_layer._pending_env = new\n"
+        "server._RESTART_PENDING = True\n"
+        "err = None\n"
+        "try:\n"
+        "    server._perform_hot_restart()\n"
+        "except BaseException as exc:\n"
+        "    err = type(exc).__name__\n"
+        "print(json.dumps({'raised': err, 'same_env': dict(os.environ) == before, 'pending_flag': server._RESTART_PENDING,\n"
+        "  'exec_called': bool(called), 'pending': fork_layer._pending_env}))\n"
+    )
+    r = subprocess.run([PY, "-B", "-c", prog], cwd=code, env=base.base_env(ws, None), capture_output=True, text=True, timeout=60)
+    try:
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        got = {"error": r.stderr[-300:]}
+    check(got == {"raised": None, "same_env": True, "pending_flag": False, "exec_called": False, "pending": None},
+          "重啟函式：換環境那一步自己失敗時，環境原樣還原、上游的「重啟中」旗標放掉（下一次按得動）、沒有 exec", str(got))
+
+    # 確認的有效期：同一份、十分鐘內才算確認過
+    prog = (
+        "import json, fork_layer as F\n"
+        "out = {}\n"
+        "out['force_first'] = F._confirm_gate('fp-A', True, 100.0)\n"
+        "out['same_in_time'] = F._confirm_gate('fp-A', True, 100.0 + F.CONFIRM_TTL_SECONDS - 1)\n"
+        "out['used_once'] = F._confirm_gate('fp-A', True, 100.0 + F.CONFIRM_TTL_SECONDS - 1)\n"
+        "F._confirm_gate('fp-A', False, 5000.0)\n"
+        "out['expired'] = F._confirm_gate('fp-A', True, 5000.0 + F.CONFIRM_TTL_SECONDS + 1)\n"
+        "F._confirm_gate('fp-A', False, 9000.0)\n"
+        "out['other_plan'] = F._confirm_gate('fp-B', True, 9001.0)\n"
+        "F._confirm_gate('fp-A', False, 9500.0)\n"
+        "out['no_force'] = F._confirm_gate('fp-A', False, 9501.0)\n"
+        "out['ttl'] = F.CONFIRM_TTL_SECONDS\n"
+        "print(json.dumps(out))\n"
+    )
+    r = subprocess.run([PY, "-B", "-c", prog], cwd=code, env=base.base_env(ws, None), capture_output=True, text=True, timeout=60)
+    try:
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+    except (IndexError, ValueError):
+        got = {"error": r.stderr[-300:]}
+    check(got == {"force_first": False, "same_in_time": True, "used_once": False, "expired": False, "other_plan": False,
+                  "no_force": False, "ttl": 600},
+          "確認的判準：沒回過 409 不算、同一份在期限內算一次、用過就失效、過期不算、別份不算、不帶 force 不算", str(got))
+
 
 GUARD_EXEC = r'''
 import os, sys, threading
 import read_guard
 # 啟動時的命令列（第一項就是執行檔），跟 fork_layer 傳給咽喉層的形狀一樣
 allowed = ("/bin/echo", "ALLOWED-EXEC")
-read_guard.install(lambda p: False, os.getcwd(), restart_argv=allowed)
+window = {"open": sys.argv[1] != "window-closed"}
+read_guard.install(lambda p: False, os.getcwd(), restart_argv=allowed, restart_allowed=lambda: window["open"])
 mode = sys.argv[1]
 def attempt():
     try:
-        if mode == "same":
+        if mode in ("same", "window-closed"):
             os.execv(allowed[0], list(allowed))
         elif mode == "other-arg":
             os.execv("/bin/echo", ["/bin/echo", "SOMETHING-ELSE"])
@@ -338,15 +449,30 @@ def attempt():
                 os.execv(allowed[0], list(allowed))
     except PermissionError:
         print("DENIED", flush=True)
-t = threading.Thread(target=attempt); t.start(); t.join()
+if mode == "no-window-fn":
+    # 沒給「現在准不准」的函式（舊的呼叫方式）：一律不放行
+    import subprocess
+    prog = ("import os, sys, threading, read_guard\n"
+            "a = ('/bin/echo', 'ALLOWED-EXEC')\n"
+            "read_guard.install(lambda p: False, os.getcwd(), restart_argv=a)\n"
+            "def go():\n"
+            "    try: os.execv(a[0], list(a))\n"
+            "    except PermissionError: print('DENIED', flush=True)\n"
+            "t = threading.Thread(target=go); t.start(); t.join()\n")
+    print(subprocess.run([sys.executable, "-B", "-c", prog], capture_output=True, text=True).stdout.strip(), flush=True)
+else:
+    t = threading.Thread(target=attempt); t.start(); t.join()
 '''
 
 
 def guard_exec_unit(root: Path) -> None:
     code = base.make_copy(root / "code-guard")
-    want = {"same": "ALLOWED-EXEC", "other-arg": "DENIED", "other-exe": "DENIED", "in-request": "DENIED"}
-    labels = {"same": "一模一樣的命令列 → 放行", "other-arg": "參數不同 → 擋", "other-exe": "執行檔不同（參數照抄）→ 擋",
-              "in-request": "一模一樣、但在請求範圍內 → 擋"}
+    want = {"same": "ALLOWED-EXEC", "other-arg": "DENIED", "other-exe": "DENIED", "in-request": "DENIED",
+            "window-closed": "DENIED", "no-window-fn": "DENIED"}
+    labels = {"same": "一模一樣的命令列、重啟函式正在執行 → 放行", "other-arg": "參數不同 → 擋", "other-exe": "執行檔不同（參數照抄）→ 擋",
+              "in-request": "一模一樣、但在請求範圍內 → 擋",
+              "window-closed": "一模一樣、但不是重啟函式在執行（例如請求裡另起的執行緒）→ 擋",
+              "no-window-fn": "一模一樣、但安裝時沒給「現在准不准」的函式 → 擋"}
     for mode, expected in want.items():
         r = subprocess.run([PY, "-B", "-c", GUARD_EXEC, mode], cwd=code, capture_output=True, text=True, timeout=30)
         check(r.stdout.strip() == expected, f"咽喉單元：非主執行緒 exec，{labels[mode]}", f"{r.stdout.strip()!r} {r.stderr[-160:]}")
@@ -417,15 +543,164 @@ def parser_matches_start_sh(root: Path) -> None:
     check(not diff, "解析器對帳：fork_layer 解析 .env 的結果跟 start.sh 的載入段逐鍵相同", str(diff))
 
 
+PLAN_PROG = r'''
+import json, os, sys
+spec = json.loads(sys.stdin.read())
+import fork_layer
+for path, target in spec.get("relink", []):
+    os.unlink(path); os.symlink(target, path)
+if spec.get("env_after_hex") is not None:
+    with open(fork_layer.ENV_FILE, "wb") as fh:
+        fh.write(bytes.fromhex(spec["env_after_hex"]))
+try:
+    p = fork_layer.plan_reload()
+    print(json.dumps({"changed": p.changed, "blockers": p.blockers, "summary": p.summary,
+                      "workspace": p.new_env.get("LOCAL_MCP_WORKSPACE")}))
+except Exception as exc:
+    print(json.dumps({"error": type(exc).__name__ + ": " + str(exc)[:200]}))
+'''
+
+
+def start_sh_env(shell_env: dict[str, str], env_file: Path) -> dict[str, str]:
+    """實跑 start.sh 的「載入 .env」那一段與算工作區的那一行，回它會交給 server.py 的環境。"""
+    lines = (SRC / "start.sh").read_text(encoding="utf-8").splitlines()
+    first = next(i for i, l in enumerate(lines) if l.startswith('if [ -f "$ENV_FILE" ]; then'))
+    last = next(i for i in range(first, len(lines)) if lines[i] == "fi")
+    ws_line = next(l for l in lines if l.startswith("WORKSPACE_DIR="))
+    script = (f'ENV_FILE="$1"\n' + "\n".join(lines[first:last + 1]) + f'\n{ws_line}\n'
+              'export LOCAL_MCP_WORKSPACE="$WORKSPACE_DIR"\n/usr/bin/env -0\n')
+    r = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in shell_env.items()], "/bin/bash", "-c", script, "bash", str(env_file)],
+                       capture_output=True, timeout=30)
+    out = {}
+    for item in r.stdout.split(b"\0"):
+        if b"=" in item:
+            k, v = item.split(b"=", 1)
+            out[k.decode("utf-8", "surrogateescape")] = v.decode("utf-8", "surrogateescape")
+    return {k: v for k, v in out.items() if k not in ("_", "SHLVL", "PWD", "OLDPWD")}
+
+
+def plan_cases(root: Path) -> None:
+    """不起服務：照 start.sh 會給的環境 import fork_layer，改 .env（或換連結），看預覽怎麼判。"""
+    code = base.make_copy(root / "code-plan")
+    home, ws, other, dir_a = root / "p-home", root / "p-ws", root / "p-other", root / "p-dirA"
+    for d in (home, ws, other, dir_a):
+        d.mkdir()
+    env_file = code / ".env"
+
+    def plan(before: str, after: bytes | None, shell: dict[str, str] | None = None, argv: tuple[str, ...] = (),
+             relink: tuple[tuple[str, str], ...] = ()) -> tuple[dict, str]:
+        """回 (預覽結果, start.sh 對改過之後的 .env 會用的工作區)。"""
+        shell_env = {"HOME": str(home), "PATH": "/usr/bin:/bin"} | (shell or {})
+        env_file.write_text(before, encoding="utf-8")
+        env = start_sh_env(shell_env, env_file) | {"PYTHONDONTWRITEBYTECODE": "1"}
+        spec = {"env_after_hex": None if after is None else after.hex(), "relink": [list(x) for x in relink]}
+        r = subprocess.run([PY, "-B", "-c", PLAN_PROG, *argv], cwd=code, env=env, input=json.dumps(spec),
+                           capture_output=True, text=True, timeout=60)
+        try:
+            got = json.loads(r.stdout.strip().splitlines()[-1])
+        except (IndexError, ValueError):
+            got = {"error": r.stderr[-300:]}
+        expected_ws = ""
+        if after is not None and b"\0" not in after:
+            try:
+                after.decode("utf-8")
+                expected_ws = start_sh_env(shell_env, env_file).get("LOCAL_MCP_WORKSPACE", "")
+            except UnicodeDecodeError:
+                pass
+        return got, expected_ws
+
+    base_line = f"LOCAL_MCP_WORKSPACE={ws}\n"
+
+    got, _ = plan(base_line, None)
+    check(got.get("changed") is False and got.get("blockers") == [], "預覽：.env 沒動 → 沒有變更、沒有擋（前提）", str(got))
+
+    got, _ = plan(base_line, base_line.encode() + b"ODD=a\x00b\n")
+    check(bool(got.get("blockers")) and ".env" in " ".join(got.get("blockers", [])), "預覽：.env 有 NUL 位元組 → 不能用熱重啟套用", str(got))
+    got, _ = plan(base_line, base_line.encode() + b"ODD=\xff\xfeZ\n")
+    check(bool(got.get("blockers")) and ".env" in " ".join(got.get("blockers", [])), "預覽：.env 不是 UTF-8 → 不能用熱重啟套用", str(got))
+
+    # 讀取範圍裡的連結換了目標：.env 一個字沒改，生效的範圍變了
+    link = root / "p-link"
+    link.symlink_to(dir_a)
+    got, _ = plan(base_line + f"MCP_READ_ROOTS={link}\n", None, relink=((str(link), str(home)),))
+    check(got.get("changed") is True and "變寬" in str(got.get("summary")) and "家目錄" in str(got.get("summary")),
+          "預覽：讀取範圍裡的連結改指到家目錄（.env 沒改）→ 算有變更、要確認，文字有變寬的警告", str(got))
+    link.unlink()
+    link.symlink_to(dir_a)
+    ws_link = root / "p-wslink"
+    ws_link.symlink_to(ws)
+    got, _ = plan(f"LOCAL_MCP_WORKSPACE={ws_link}\n", None, relink=((str(ws_link), str(other)),))
+    check(got.get("changed") is True and str(other) in str(got.get("summary")),
+          "預覽：工作區本身是連結、換了目標 → 算有變更，文字寫出新的位置", str(got))
+
+    ws_link.unlink()
+    ws_link.symlink_to(ws)
+    got, _ = plan(f"LOCAL_MCP_WORKSPACE={ws_link}\nMCP_READ_ONLY=0\n", None, relink=((str(ws_link), str(other)),))
+    check(got.get("changed") is True and str(other) in str(got.get("summary")),
+          "預覽：可寫模式（不套用讀取範圍）下工作區連結換了目標 → 一樣算有變更", str(got))
+
+    # 命令列旗標：start.sh 把這兩個設定轉成旗標，熱重啟沿用舊的命令列，關不掉
+    for key, flag in (("MCP_ALLOW_GUI_SUDO", "--allow-gui-sudo"), ("MCP_REQUIRE_CHANGE_SUMMARY", "--require-change-summary")):
+        got, _ = plan(base_line + f"MCP_READ_ONLY=0\n{key}=1\n", (base_line + f"MCP_READ_ONLY=0\n{key}=0\n").encode(), argv=(flag,))
+        check(any(key in x for x in got.get("blockers", [])), f"預覽：{key} 從開改成關、而命令列帶著 {flag} → 不能用熱重啟套用", str(got))
+        got, _ = plan(base_line + f"MCP_READ_ONLY=0\n{key}=1\n", (base_line + "MCP_READ_ONLY=0\n").encode(), argv=(flag,))
+        check(any(key in x for x in got.get("blockers", [])), f"預覽：{key} 那一行刪掉、而命令列帶著 {flag} → 一樣擋", str(got))
+        got, _ = plan(base_line + f"MCP_READ_ONLY=0\n{key}=1\n", (base_line + f"MCP_READ_ONLY=0\n{key}=1\nMCP_TERMINAL_LOG_ALL=1\n").encode(), argv=(flag,))
+        check(got.get("blockers") == [] and got.get("changed") is True, f"預覽：{key} 沒動、改的是別的 → 不擋（擋的是關掉它，不是帶著旗標就不能用）", str(got))
+
+    got, _ = plan(base_line + "MCP_READ_ONLY=0\n", (base_line + "MCP_READ_ONLY=0\nMCP_TERMINAL_LOG_ALL=1\n").encode(), argv=("--allow-gui-sudo",))
+    check(got.get("blockers") == [] and got.get("changed") is True,
+          "預覽：手動帶旗標起的服務（.env 從來沒設那個鍵）→ 不擋，改別的設定照樣能熱重啟", str(got))
+
+    # 可寫模式下的兩種變寬
+    rw = base_line + "MCP_READ_ONLY=0\n"
+    got, _ = plan(rw, (rw + "MCP_ALLOW_GUI_SUDO=1\n").encode())
+    check(got.get("blockers") == [] and "變寬" in str(got.get("summary")) and "管理員" in str(got.get("summary")),
+          "預覽：可寫模式打開 MCP_ALLOW_GUI_SUDO → 確認文字警告會多出以管理員權限執行命令的工具", str(got))
+    got, _ = plan(rw, (rw + "LOCAL_MCP_VISION_CMD=/bin/echo {image}\n").encode())
+    check("變寬" in str(got.get("summary")) and "LOCAL_MCP_VISION_CMD" in str(got.get("summary")),
+          "預覽：可寫模式新加 LOCAL_MCP_VISION_CMD → 確認文字警告圖片會交給外部命令", str(got))
+    got, _ = plan(rw, (rw + "MCP_REQUIRE_CHANGE_SUMMARY=1\n").encode())
+    check(got.get("changed") is True and "變寬" not in str(got.get("summary")),
+          "預覽：可寫模式打開 MCP_REQUIRE_CHANGE_SUMMARY（變嚴）→ 要確認，但沒有「變寬」（對照組）", str(got))
+    got, _ = plan(base_line, (base_line + "MCP_ALLOW_GUI_SUDO=1\nLOCAL_MCP_VISION_CMD=/bin/echo {image}\n").encode())
+    check("變寬" not in str(got.get("summary")), "預覽：唯讀模式下加這兩個設定（都不生效）→ 沒有「變寬」（對照組）", str(got))
+
+    # 工作區：每一種寫法都跟 start.sh 對同一份 .env 算出來的一樣（答案是實跑 start.sh 那幾行得到的）
+    ws_cases = [
+        ("只設 GEMINI_MCP_WORKSPACE、改它的值", f"GEMINI_MCP_WORKSPACE={other}\n", f"GEMINI_MCP_WORKSPACE={ws}\n", {}, str(ws)),
+        ("都沒設（用的是家目錄）、.env 新加 GEMINI", "X=1\n", f"X=1\nGEMINI_MCP_WORKSPACE={other}\n", {}, str(other)),
+        ("LOCAL_MCP_WORKSPACE= 空值", base_line, "LOCAL_MCP_WORKSPACE=\n", {}, str(home)),
+        ("LOCAL_MCP_WORKSPACE 那一行刪掉", base_line, "X=1\n", {}, str(home)),
+        ("刪掉 LOCAL、留 GEMINI", base_line + f"GEMINI_MCP_WORKSPACE={other}\n", f"GEMINI_MCP_WORKSPACE={other}\n", {}, str(other)),
+        ("只設 GEMINI、後來刪掉", f"GEMINI_MCP_WORKSPACE={ws}\n", "X=1\n", {}, str(home)),
+        ("LOCAL 換一個值", base_line, f"LOCAL_MCP_WORKSPACE={other}\n", {}, str(other)),
+        ("工作區來自 shell（.env 沒設）、.env 新加 GEMINI", "X=1\n", f"X=1\nGEMINI_MCP_WORKSPACE={other}\n", {"LOCAL_MCP_WORKSPACE": str(ws)}, str(ws)),
+        ("工作區來自 shell、.env 新加 LOCAL", "X=1\n", f"LOCAL_MCP_WORKSPACE={other}\n", {"LOCAL_MCP_WORKSPACE": str(ws)}, str(other)),
+    ]
+    for label, before, after, shell, hand in ws_cases:
+        got, from_start_sh = plan(before, after.encode(), shell=shell)
+        check(from_start_sh == hand, f"工作區對帳（前提）：{label} → start.sh 那幾行實跑的結果跟手算的一樣", f"{from_start_sh!r} vs {hand!r}")
+        check(got.get("workspace") == from_start_sh and got.get("blockers") == [],
+              f"工作區對帳：{label} → 熱重啟用的工作區跟重跑 start.sh 一樣", f"{got.get('workspace')!r} vs {from_start_sh!r}  {got}")
+
+
 def main() -> int:
     root = Path(os.path.realpath(tempfile.mkdtemp(prefix="mcp-hotreload-")))
     print(f"受測原始碼：{SRC}", flush=True)
     try:
-        parser_matches_start_sh(root)
-        guard_exec_unit(root)
-        env_restored_when_exec_fails(root)
-        journey(root)
-        restart_function_renamed(root)
+        # HOT_RELOAD_ONLY=unit／service：只跑不起服務的部分／只跑起服務的部分（突變測試用；平常不設，全跑）
+        only = os.environ.get("HOT_RELOAD_ONLY", "")
+        if only:
+            print(f"只跑：{only}", flush=True)
+        if only != "service":
+            parser_matches_start_sh(root)
+            guard_exec_unit(root)
+            env_restored_when_exec_fails(root)
+            plan_cases(root)
+        if only != "unit":
+            journey(root)
+            restart_function_renamed(root)
     finally:
         for p in base._procs:
             if p.poll() is None:

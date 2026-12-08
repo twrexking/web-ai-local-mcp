@@ -147,13 +147,17 @@ def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str
     return None
 
 
-def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tuple[str, ...] | None = None) -> None:
+def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tuple[str, ...] | None = None,
+            restart_allowed: Callable[[], bool] | None = None) -> None:
     """Install the audit hook. `is_allowed(real_path)` is the allowlist predicate (safety.is_within_read_roots).
 
-    `restart_argv` is the exact command line the server was started with (executable first). When given, an
-    `os.exec*` of exactly that command line from outside a request scope is let through: that is the local
-    /activity page's hot restart, which re-executes the server from a timer thread. Any other exec, and the
-    same exec from inside a request, stays refused.
+    `restart_argv` is the exact command line the server was started with (executable first) and
+    `restart_allowed()` says whether the calling thread is, right now, inside the hot-restart function
+    (fork_layer opens that window only around upstream's _perform_hot_restart, on that one thread). An
+    `os.exec*` is let through only when all of these hold: the window is open for this thread, it is not in a
+    request scope, and the command line is exactly `restart_argv`. Everything else stays refused, including
+    the same command line from a thread some request started (a new thread does not inherit the request
+    scope, which is why the window is needed). Without `restart_allowed` no exec is let through at all.
 
     Must be called from the main thread. Audit hooks cannot be removed, so this is done once, only when the
     server is about to serve in read-only mode with a restricted allowlist.
@@ -304,7 +308,8 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
         elif event in _SPAWN_EVENTS:
             if not enforced():
                 return
-            if event == "os.exec" and wanted_restart is not None and not _IN_REQUEST.get():
+            if (event == "os.exec" and wanted_restart is not None and restart_allowed is not None
+                    and not _IN_REQUEST.get() and restart_allowed() is True):
                 try:
                     launched = (os.fsdecode(args[0]),) + tuple(os.fsdecode(a) for a in args[1])
                 except (IndexError, TypeError, ValueError):

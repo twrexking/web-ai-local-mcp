@@ -37,6 +37,8 @@ import json
 import os
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
@@ -158,6 +160,25 @@ def parse_env_file(path: Path) -> dict[str, str]:
     return found
 
 
+def env_file_problem(path: Path) -> str | None:
+    """Why this .env cannot be applied by a hot restart, or None. bash (start.sh's loader) and Python do not
+    agree on a NUL byte (bash cuts the value there) or on bytes that are not UTF-8, and a NUL cannot be put in
+    an environment variable at all, so such a file is not interpreted here: the answer is a full restart."""
+    try:
+        raw = Path(path).read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return f".env 讀不到（{type(exc).__name__}）。"
+    if b"\0" in raw:
+        return ".env 裡有 NUL 位元組（請先修掉）。"
+    try:
+        raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return ".env 不是 UTF-8 編碼（請先改存成 UTF-8）。"
+    return None
+
+
 def _file_fingerprint(path: Path) -> str | None:
     try:
         return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -175,11 +196,67 @@ def _workspace_of(env: Mapping[str, str]) -> Path:
 # Keys the running process got from .env. A key that was there and is no longer in the file has to be removed
 # from the environment on restart, otherwise deleting a line (say MCP_READ_ROOTS) would leave the old, wider
 # value in force.
-_env_keys_loaded: set[str] = set(parse_env_file(ENV_FILE))
+_env_at_start: dict[str, str] = parse_env_file(ENV_FILE)
+_env_keys_loaded: set[str] = set(_env_at_start)
 _secret_at_start: str | None = None
 _pending_env: dict[str, str] | None = None
 _reload_ready = False
 _restart_argv: tuple[str, ...] | None = None
+
+_WS, _WS_OLD = "LOCAL_MCP_WORKSPACE", "GEMINI_MCP_WORKSPACE"
+
+
+def _workspace_origin() -> str:
+    """Where this process's LOCAL_MCP_WORKSPACE came from. start.sh always passes one, worked out as
+    `${LOCAL_MCP_WORKSPACE:-${GEMINI_MCP_WORKSPACE:-$HOME}}` after loading .env, so the variable alone does
+    not say whether .env set it. Told apart by value; needed to redo that line for a changed .env."""
+    now = os.environ.get(_WS, "")
+    if not now:
+        return "unset"  # not started by start.sh
+    if _env_at_start.get(_WS, "") == now:
+        return "env_file"
+    if now == os.environ.get(_WS_OLD, ""):
+        return "fallback"
+    if now == os.environ.get("HOME", ""):
+        return "fallback"
+    return "shell"  # exported in the shell that ran start.sh; .env did not set it
+
+
+_workspace_origin_at_start = _workspace_origin()
+
+# Settings start.sh turns into command-line flags. A hot restart re-executes with the same command line and
+# server.py looks at the flag first, so a flag that is there cannot be switched off this way.
+_FLAG_SETTINGS = (("MCP_REQUIRE_CHANGE_SUMMARY", "--require-change-summary"), ("MCP_ALLOW_GUI_SUDO", "--allow-gui-sudo"))
+_ON_VALUES = {"1", "true", "yes", "on"}  # what server.py accepts from the environment
+
+
+def _setting_on(env: Mapping[str, str], key: str) -> bool:
+    return env.get(key, "0").strip().lower() in _ON_VALUES
+
+
+# A confirmation is for one plan: the fingerprint of the last plan answered with 409, and when. The page only
+# sends back {"force": true}, so which plan was confirmed has to be remembered here.
+CONFIRM_TTL_SECONDS = 600
+_confirmation: tuple[str, float] | None = None
+
+
+def _confirm_gate(fingerprint: str, force: bool, now: float) -> bool:
+    """True = go ahead. False = answer 409 with this plan (it is now the one waiting for confirmation)."""
+    global _confirmation
+    seen = _confirmation
+    if force and seen is not None and seen[0] == fingerprint and 0 <= now - seen[1] <= CONFIRM_TTL_SECONDS:
+        _confirmation = None  # one confirmation, one restart
+        return True
+    _confirmation = (fingerprint, now)
+    return False
+
+
+# Open only while the hot-restart function is calling upstream's, and only for that thread (see install()).
+_exec_window = threading.local()
+
+
+def _restart_exec_allowed() -> bool:
+    return getattr(_exec_window, "open", False) is True
 
 
 class ReloadPlan(NamedTuple):
@@ -187,6 +264,7 @@ class ReloadPlan(NamedTuple):
     changed: bool
     blockers: list[str]
     summary: str
+    fingerprint: str = ""
 
 
 def _describe_roots(read_only: bool, roots: tuple[Path, ...] | None) -> str:
@@ -201,21 +279,32 @@ def plan_reload() -> ReloadPlan:
     """What a hot restart would run with, given .env as it is on disk right now. Reads only; changes nothing."""
     current = dict(os.environ)
     current.pop(HOT_RESTART_MARK, None)
+    unreadable = env_file_problem(ENV_FILE)
+    if unreadable:
+        return ReloadPlan(current, False, [unreadable], "")
     from_file = parse_env_file(ENV_FILE)
     new_env = dict(current)
     removed = _env_keys_loaded - set(from_file)
     for key in removed:
         new_env.pop(key, None)
     new_env.update(from_file)
-    if "LOCAL_MCP_WORKSPACE" in removed:
-        # what start.sh passes when .env does not set it
-        new_env["LOCAL_MCP_WORKSPACE"] = new_env.get("GEMINI_MCP_WORKSPACE", "").strip() or str(Path.home())
+    # The workspace start.sh would pass for this .env (its WORKSPACE_DIR line; an empty value counts as unset).
+    # tests/test_hot_reload.py runs that line of start.sh on the same files and compares.
+    if from_file.get(_WS, ""):
+        pass
+    elif _workspace_origin_at_start == "shell":
+        new_env[_WS] = current.get(_WS, "")
+    elif _workspace_origin_at_start != "unset":
+        new_env[_WS] = new_env.get(_WS_OLD, "") or new_env.get("HOME", "") or str(Path.home())
     new_read_only = _resolve_read_only(new_env)
     if new_read_only:
         new_env.pop("LOCAL_MCP_VISION_CMD", None)  # the restarted process would drop it anyway
     changed_keys = sorted(k for k in set(current) | set(new_env) if current.get(k) != new_env.get(k))
 
     blockers: list[str] = []
+    for key, flag in _FLAG_SETTINGS:
+        if flag in sys.argv[1:] and _setting_on(current, key) and not _setting_on(new_env, key):
+            blockers.append(f"{key} 關掉了，但服務啟動時的命令列帶著 {flag}，熱重啟會沿用它、關不掉。")
     if current.get("MCP_PORT", "") != new_env.get("MCP_PORT", ""):
         blockers.append("MCP_PORT 改了：隧道還接在原本的埠上。")
     if current.get("MCP_SECRET", "") != new_env.get("MCP_SECRET", "") or _file_fingerprint(SECRET_FILE) != _secret_at_start:
@@ -241,6 +330,20 @@ def plan_reload() -> ReloadPlan:
         if roots is not None and any(r == home or r in home.parents for r in roots):
             wider.append("範圍涵蓋整個家目錄或更大")
 
+    if not new_read_only:
+        sudo_now = not READ_ONLY and ("--allow-gui-sudo" in sys.argv[1:] or _setting_on(current, "MCP_ALLOW_GUI_SUDO"))
+        if not sudo_now and ("--allow-gui-sudo" in sys.argv[1:] or _setting_on(new_env, "MCP_ALLOW_GUI_SUDO")):
+            wider.append("會多出以管理員權限執行命令的工具（MCP_ALLOW_GUI_SUDO）")
+        vision = new_env.get("LOCAL_MCP_VISION_CMD", "").strip()
+        if vision and vision != current.get("LOCAL_MCP_VISION_CMD", "").strip():
+            wider.append("read_image 會把圖片交給一個外部命令（LOCAL_MCP_VISION_CMD）")
+
+    # What is in force, not only what .env says: a symlink in the read roots or the workspace may point
+    # somewhere else now, with .env untouched.
+    in_force_now = (READ_ONLY, DEFAULT_WORKSPACE, READ_ROOTS if READ_ONLY else ())
+    in_force_new = (new_read_only, workspace, roots if new_read_only else ())
+    moved = in_force_now != in_force_new
+
     lines = [
         "重新讀取 .env 之後會變成：",
         f"・存取模式：{'唯讀' if new_read_only else '可寫'}" + ("" if new_read_only == READ_ONLY else f"（原本是{'唯讀' if READ_ONLY else '可寫'}）"),
@@ -251,11 +354,17 @@ def plan_reload() -> ReloadPlan:
     others = [k for k in changed_keys if k not in ("MCP_READ_ONLY", "MCP_READ_ROOTS", "LOCAL_MCP_WORKSPACE")]
     if others:
         lines.append("・其他有變的設定：" + "、".join(others))
+    if moved and not changed_keys:
+        lines.append("・.env 的內容沒變，但裡面的路徑現在指到別的位置（符號連結換了目標，或目錄搬了）")
     for item in wider:
         lines.append(f"⚠ 變寬了：{item}")
     if not READ_ONLY or not new_read_only:
         lines.append("（正在執行的背景工作會被終止。）")
-    return ReloadPlan(new_env, bool(changed_keys), blockers, "\n".join(lines))
+    summary = "\n".join(lines)
+    digest = hashlib.sha256(
+        json.dumps([sorted(new_env.items()), summary, [str(x) for x in (roots or ())], roots is None], ensure_ascii=False).encode("utf-8", "surrogateescape")
+    ).hexdigest()
+    return ReloadPlan(new_env, bool(changed_keys) or moved, blockers, summary, digest)
 
 
 def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
@@ -284,19 +393,27 @@ def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
                 {"ok": False, "error": "needs_full_restart", "message": "這次的變更不能用熱重啟套用：" + " ".join(plan.blockers) + RESTART_FULL},
                 status_code=400,
             )
-        if plan.changed and not force:
+        if plan.changed and not _confirm_gate(plan.fingerprint, force, time.monotonic()):
             # Same shape upstream uses for "background jobs are still running": the page shows `message` in a
-            # confirm box and repeats the request with force=true when the user accepts.
+            # confirm box and repeats the request with force=true when the user accepts. force=true only
+            # counts for the plan shown last: if .env changed again meanwhile, or nothing was shown at all,
+            # this is answered again (the page then shows the new text).
             return JSONResponse(
                 {"ok": False, "has_running_jobs": True, "running_count": 0, "settings_changed": True, "message": plan.summary},
                 status_code=409,
             )
         _pending_env = dict(plan.new_env)
         _pending_env[HOT_RESTART_MARK] = "1"
-        response = await upstream(request)
-        if getattr(response, "status_code", 500) != 200:
-            _pending_env = None  # upstream did not go ahead (running jobs, syntax error, ...)
-        return response
+        went_ahead = False
+        try:
+            response = await upstream(request)
+            went_ahead = getattr(response, "status_code", 500) == 200
+            return response
+        finally:
+            if not went_ahead:
+                # Upstream did not go ahead (running jobs, syntax error, an exception). Tidiness only: the
+                # next request works out its own plan and replaces whatever is left here.
+                _pending_env = None
 
     return restart
 
@@ -530,7 +647,8 @@ def before_serving(server: Any) -> None:
         for root in READ_ROOTS:
             wide = root == home or root in home.parents
             _say(f"  {root}" + ("   <-- WARNING: this covers your whole home directory or more" if wide else ""))
-        read_guard.install(is_within_read_roots, BASE_DIR, restart_argv=_restart_argv if _reload_ready else None)
+        read_guard.install(is_within_read_roots, BASE_DIR, restart_argv=_restart_argv if _reload_ready else None,
+                           restart_allowed=_restart_exec_allowed)
     elif READ_ROOTS is None:
         _say("Read allowlist: OFF (MCP_READ_ROOTS=*), any readable path is served")
     else:
@@ -746,17 +864,29 @@ def install(ns: dict[str, Any]) -> None:
         def restart_with_current_env() -> None:
             global _pending_env
             new_env, _pending_env = _pending_env, None
-            if new_env is None:
-                hot_restart()
-                return
             saved = dict(os.environ)
-            os.environ.clear()
-            os.environ.update(new_env)
+            _exec_window.open = True  # the throat guard lets this thread re-execute the server, nothing else
             try:
+                if new_env is not None:
+                    os.environ.clear()
+                    os.environ.update(new_env)
                 hot_restart()  # does not return when the exec succeeds
+            except Exception as exc:
+                # e.g. a value the OS refuses as an environment variable. The server keeps running as it was.
+                print(f"[web-ai-local-mcp] hot restart did not happen ({type(exc).__name__}); settings unchanged",
+                      file=sys.stderr, flush=True)
             finally:
-                os.environ.clear()
-                os.environ.update(saved)
+                # Only reached when the process was not replaced.
+                _exec_window.open = False
+                if new_env is not None:
+                    os.environ.clear()
+                    os.environ.update(saved)
+                lock = ns.get("_RESTART_LOCK")
+                if lock is not None:
+                    with lock:
+                        ns["_RESTART_PENDING"] = False  # otherwise every later click answers "already restarting"
+                else:
+                    ns["_RESTART_PENDING"] = False
 
         ns["_perform_hot_restart"] = restart_with_current_env
         # exactly what upstream passes to os.execv
