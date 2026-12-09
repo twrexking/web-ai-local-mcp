@@ -16,6 +16,8 @@ upstream wrote them. What the two hooks do:
          tells the model to save memory and start background commands);
        - marks every tool / resource / prompt call as "serving a remote request" for read_guard;
        - adds `mode` and `read_roots` to the /health response (start.sh shows them);
+       - in read-only mode adds a status bar to the local /activity page and hides the panels that only make
+         sense with write tools; adds the same data to /activity/events (tools/prep_review.py reads it);
        - prints the access mode and allowlist, runs the self-check and installs read_guard before serving.
 
   B. `install()` wraps the functions that take a path from the model, so a path outside the allowlist is
@@ -43,7 +45,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
 from mcp.types import TextContent
-from starlette.responses import JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse
 
 import read_guard
 from activity_monitor import is_local_only_request, record_activity
@@ -541,6 +543,116 @@ def read_denied(target: object, action: str = "read") -> str | None:
     )
 
 
+# ── The local /activity page in read-only mode ──────────────────────────────────────────────────────────────
+# Upstream's page is built for the read-write bridge: a permission switch that says "全权限", panels for file
+# changes, artifacts and the swarm board, a queue of commands waiting for approval. None of that exists in
+# read-only mode, and the page says nothing about what is in force (mode, workspace, read roots, tools). Both
+# are fixed here, on the way out: server.py and activity_monitor.py are not touched. Only a 200 answer is ever
+# changed, so a request upstream refused (not a direct local one) learns nothing.
+_registered_tools: list[str] = []   # filled in before_serving(): what actually ended up registered
+
+_UI_STYLE = """<style id="fork-ro-style">
+    .menu-section-block:has(.perm-group), #btnMutations, #btnStats, #statsPanel, #btnArtifacts, #artifactsPanel,
+    #btnSwarm, #swarmPanel, #approvalBar, .rollback-btn { display: none !important; }
+    .fork-ro-bar { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; margin: 0 0 12px; padding: 10px 14px;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-sm);
+      font-size: 13px; color: var(--text-secondary); }
+    .fork-ro-line { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: baseline; flex-basis: 100%; }
+    .fork-ro-pill { padding: 2px 9px; border-radius: 999px; background: var(--green-bg); color: var(--green); font-weight: 600; }
+    .fork-ro-pill.fork-ro-warn { background: var(--amber-bg); color: var(--amber); }
+    .fork-ro-pill.fork-ro-bad { background: var(--red-bg); color: var(--red); }
+    .fork-ro-item code, .fork-ro-more li { font-family: ui-monospace, Menlo, monospace; font-size: 12px; word-break: break-all; }
+    .fork-ro-item code { color: var(--text); }
+    .fork-ro-more summary { cursor: pointer; color: var(--text); }
+    .fork-ro-more[open] { flex-basis: 100%; }
+    .fork-ro-more ul { margin: 6px 0 2px; padding-left: 18px; }
+    .fork-ro-more li.fork-ro-wide { color: var(--red); }
+  </style>"""
+
+_UI_SCRIPT = """<script id="fork-ro-script">
+    (function () {
+      var holder = document.getElementById('fork-meta');
+      var main = document.querySelector('main');
+      if (!holder || !main) return;
+      var meta;
+      try { meta = JSON.parse(holder.textContent); } catch (e) { return; }
+      var perm = document.querySelector('.perm-group');
+      var block = perm && perm.closest('.menu-section-block');
+      if (block) block.style.display = 'none';
+      function el(tag, cls, text) {
+        var node = document.createElement(tag);
+        if (cls) node.className = cls;
+        if (text !== undefined && text !== null) node.textContent = text;
+        return node;
+      }
+      function more(title, items, marked) {
+        var box = el('details', 'fork-ro-more');
+        box.appendChild(el('summary', null, title));
+        var ul = el('ul');
+        items.forEach(function (item) {
+          ul.appendChild(el('li', marked && marked.indexOf(item) >= 0 ? 'fork-ro-wide' : null, item));
+        });
+        box.appendChild(ul);
+        return box;
+      }
+      var roots = meta.read_roots || [], wide = meta.wide_roots || [], tools = meta.tools || [];
+      var unreviewed = meta.unreviewed_tools || [], ignored = meta.ignored_roots || [];
+      var bar = el('section', 'fork-ro-bar');
+      bar.id = 'forkReadonlyBar';
+      var line = el('div', 'fork-ro-line');
+      line.appendChild(el('span', 'fork-ro-pill', '唯讀模式'));
+      var where = el('span', 'fork-ro-item', '工作區 ');
+      where.appendChild(el('code', null, meta.workspace || ''));
+      line.appendChild(where);
+      if (meta.read_roots_unrestricted) line.appendChild(el('span', 'fork-ro-pill fork-ro-bad', '讀取範圍不限制（MCP_READ_ROOTS=*）'));
+      if (wide.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-bad', '範圍涵蓋家目錄'));
+      if (unreviewed.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-warn', unreviewed.length + ' 個上游新工具還沒審過'));
+      if (ignored.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-warn', ignored.length + ' 項讀取範圍被忽略'));
+      bar.appendChild(line);
+      if (!meta.read_roots_unrestricted) bar.appendChild(more('可讀範圍 ' + roots.length + ' 個根', roots, wide));
+      bar.appendChild(more('開放 ' + tools.length + ' 個工具', tools));
+      if (unreviewed.length) bar.appendChild(more('還沒審過的新工具（沒有開放）', unreviewed));
+      if (ignored.length) bar.appendChild(more('被忽略的讀取範圍（不是絕對路徑）', ignored));
+      main.insertBefore(bar, main.firstChild);
+    })();
+  </script>"""
+
+
+def _fork_ui_meta() -> dict[str, Any]:
+    """What is in force in this process. Paths included: only ever sent in answer to a direct local request."""
+    home = Path(os.path.realpath(Path.home()))
+    roots = list(READ_ROOTS or ()) if READ_GUARD_ACTIVE else []
+    return {
+        "mode": "read-only" if READ_ONLY else "read-write",
+        "workspace": str(DEFAULT_WORKSPACE),
+        "read_roots_unrestricted": not READ_GUARD_ACTIVE,
+        "read_roots": [str(root) for root in roots],
+        "wide_roots": [str(root) for root in roots if root == home or root in home.parents],
+        "ignored_roots": list(READ_ROOTS_IGNORED),
+        "tools": list(_registered_tools) if READ_ONLY else [],
+        "unreviewed_tools": unreviewed_tools() if READ_ONLY else [],
+    }
+
+
+def inject_readonly_ui(html: str, meta: Mapping[str, Any]) -> str | None:
+    """Upstream's page with our style, data and script added, or None when the page no longer has the three
+    places we rely on (then the caller sends upstream's page as it is). Every `<` in the data is written as a
+    JSON escape, so a path containing `</script>` cannot end the data block."""
+    if html.count("</head>") != 1 or html.count("</body>") != 1 or "<main>" not in html:
+        return None
+    data = json.dumps(dict(meta), ensure_ascii=False).replace("<", "\\" + "u003c")
+    tail = f'<script id="fork-meta" type="application/json">{data}</script>\n  {_UI_SCRIPT}\n'
+    return html.replace("</head>", f"  {_UI_STYLE}\n</head>").replace("</body>", f"  {tail}</body>")
+
+
+def _json_body(response: Any) -> dict[str, Any] | None:
+    try:
+        body = json.loads(bytes(response.body).decode("utf-8"))
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
 # ── Hook A ──────────────────────────────────────────────────────────────────────────────────────────────────
 def _tool_refusal(name: str, annotations: object) -> str | None:
     """Why a tool must not exist in read-only mode, or None when it may."""
@@ -619,6 +731,41 @@ def guarded(base: type) -> type:
                     return func
 
                 return wrap_restart
+            if path == "/activity":
+                def wrap_page(func: Callable[..., Any]) -> Callable[..., Any]:
+                    @functools.wraps(func)
+                    async def page(request: Any) -> Any:
+                        response = await func(request)
+                        if not READ_ONLY or getattr(response, "status_code", 200) != 200:
+                            return response
+                        try:
+                            html = bytes(response.body).decode("utf-8")
+                        except Exception:
+                            return response
+                        injected = inject_readonly_ui(html, _fork_ui_meta())
+                        return response if injected is None else HTMLResponse(injected)
+
+                    register(page)
+                    return func
+
+                return wrap_page
+            if path == "/activity/events":
+                def wrap_events(func: Callable[..., Any]) -> Callable[..., Any]:
+                    @functools.wraps(func)
+                    async def events(request: Any) -> Any:
+                        response = await func(request)
+                        if getattr(response, "status_code", 200) != 200:
+                            return response
+                        body = _json_body(response)
+                        if body is None:
+                            return response
+                        body["fork"] = _fork_ui_meta()
+                        return JSONResponse(body)
+
+                    register(events)
+                    return func
+
+                return wrap_events
             if path != "/health":
                 return register
 
@@ -688,8 +835,12 @@ def _say(text: str) -> None:
 
 
 def before_serving(server: Any) -> None:
-    global _secret_at_start
+    global _secret_at_start, _registered_tools
     _secret_at_start = _file_fingerprint(SECRET_FILE)  # main() has created it by now
+    try:
+        _registered_tools = sorted(tool.name for tool in asyncio.run(server.list_tools()))
+    except Exception:
+        _registered_tools = []
     if READ_ONLY:
         problems = startup_problems(server)
         if problems:

@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import re
 import time
 import zlib
 from pathlib import Path
@@ -191,6 +192,87 @@ def read_only_routes(code: Path, ws: Path) -> None:
     stop(proc, code, port)
 
 
+def page_meta(page: str) -> dict:
+    found = re.search(r'<script id="fork-meta" type="application/json">(.*?)</script>', page, re.S)
+    try:
+        return json.loads(found.group(1)) if found else {}
+    except ValueError:
+        return {}
+
+
+# 唯讀狀態列靠上游頁面的這幾樣；上游改名或拿掉的時候這裡會紅（該藏的藏不掉，或狀態列插不進去）
+UPSTREAM_PAGE_PARTS = ('class="perm-group"', 'class="menu-section-block"', 'id="btnMutations"', 'id="btnStats"', 'id="statsPanel"',
+                       'id="btnArtifacts"', 'id="artifactsPanel"', 'id="btnSwarm"', 'id="swarmPanel"', 'id="approvalBar"', "<main>")
+
+
+def readonly_ui(code: Path, ws: Path, base_dir: Path) -> None:
+    """唯讀模式的監控頁：多一列生效的設定、藏掉用不到的面板；不是本機請求什麼都拿不到。"""
+    odd = base_dir / "ws<img src=x onerror=1>"          # 路徑裡有 <：進到頁面時不能變成標籤
+    odd.mkdir()
+    real = os.path.realpath(odd)
+    proc, port, secret = start(code, odd, None)
+    status, page = request(port, "GET", "/activity")
+    meta = page_meta(page)
+    check(status == 200 and 'id="fork-ro-style"' in page and 'id="fork-ro-script"' in page and bool(meta),
+          "唯讀：本機開監控頁，頁面多了樣式、資料與腳本", f"{status} {page[:120]}")
+    check(meta.get("mode") == "read-only" and meta.get("workspace") == real and meta.get("read_roots") == [real]
+          and meta.get("read_roots_unrestricted") is False and meta.get("wide_roots") == [] and meta.get("ignored_roots") == [],
+          "唯讀：資料寫的是這個服務生效的模式、工作區、根", str(meta))
+    names, _ok, _why = asyncio.run(base.call(f"http://127.0.0.1:{port}/mcp/{secret}", "list_files", {"path": str(odd)}))
+    check(bool(names) and sorted(meta.get("tools") or []) == sorted(names) and "write_file" not in names,
+          "唯讀：資料裡的工具清單就是用戶端實際列得到的那幾個", f"頁面 {meta.get('tools')}／用戶端 {names}")
+    check("<img src=x onerror=1>" not in page and str(meta.get("workspace", "")).endswith("ws<img src=x onerror=1>"),
+          "唯讀：路徑裡的 < 在頁面原始碼裡是跳脫過的，資料讀回來還是原來的字", page[page.find("fork-meta"):][:200])
+    gone = [part for part in UPSTREAM_PAGE_PARTS if part not in page]
+    check(not gone, "唯讀：上游頁面還有狀態列依賴的那幾樣（要藏的元素、插入的位置）", "找不到：" + "、".join(gone))
+    ours = re.search(r'<style id="fork-ro-style">(.*?)</style>', page, re.S)      # 只看 fork 加的那一段，上游的樣式裡也有這些選擇器
+    rule = (ours.group(1).split("{", 1)[0] if ours else "")
+    want_hidden = (".menu-section-block:has(.perm-group)", "#btnMutations", "#btnStats", "#statsPanel", "#btnArtifacts", "#artifactsPanel",
+                   "#btnSwarm", "#swarmPanel", "#approvalBar", ".rollback-btn")
+    not_hidden = [sel for sel in want_hidden if sel not in [part.strip() for part in rule.split(",")]]
+    check(bool(ours) and not not_hidden and "display: none" in ours.group(1),
+          "唯讀：fork 的樣式藏掉權限鎖、改動篩選、三個寫入用的面板、高危確認與撤銷按鈕", "沒藏到：" + "、".join(not_hidden))
+    status, text = request(port, "GET", "/activity/events")
+    try:
+        body = json.loads(text)
+    except ValueError:
+        body = {}
+    check(status == 200 and body.get("fork") == meta and "events" in body and "boot_id" in body,
+          "唯讀：/activity/events 帶同一份資料，上游原本的欄位還在", f"{status} {str(body)[:200]}")
+    for path in ("/activity", "/activity/events"):
+        for label, headers, host in (("多帶 Cf-Ray", {"Cf-Ray": "203.0.113.9"}, None), ("多帶 X-Forwarded-For", {"X-Forwarded-For": "203.0.113.9"}, None),
+                                     ("Host 是隧道網域", {}, "example-tunnel.trycloudflare.com")):
+            status, text = request(port, "GET", path, headers, None, host)
+            leaks = [word for word in ("fork-meta", "fork-ro", "read_roots", "onerror", real, "list_files") if word in text]
+            check(status == 403 and not leaks, f"唯讀：不是本機請求（{label}）打 {path} → 403，回應裡沒有 fork 加的任何東西",
+                  f"{status} 漏出 {leaks} {text[:80]}")
+    stop(proc, code, port)
+
+    proc, port, _secret = start(code, ws, None, {"MCP_READ_ROOTS": "*"})
+    meta = page_meta(request(port, "GET", "/activity")[1])
+    check(meta.get("mode") == "read-only" and meta.get("read_roots_unrestricted") is True and meta.get("read_roots") == [],
+          "唯讀、MCP_READ_ROOTS=*：資料標明讀取範圍不限制", str(meta))
+    stop(proc, code, port)
+
+    # 插入的函式本身：插入點不齊就不改頁面（上游改了頁面結構時，退回上游的頁面比送一頁壞的好）
+    prog = ("import json, sys, fork_layer as f\n"
+            "print(json.dumps([f.inject_readonly_ui(h, {'workspace': '<x>'}) for h in json.loads(sys.argv[1])]))\n")
+    pages = ["<html><head></head><body><main></main></body></html>", "<html><body>no anchors</body></html>",
+             "<html><head></head><body><main></main></body></body></html>", "<html><head></head><body><div></div></body></html>"]
+    r = subprocess.run([PY, "-B", "-c", prog, json.dumps(pages)], cwd=code, env=base.base_env(ws, None),
+                       capture_output=True, text=True, timeout=60)
+    try:
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        got = []
+    first = got[0] if got and isinstance(got[0], str) else ""
+    escaped = "\\" + "u003cx>"
+    check(len(got) == 4 and "fork-meta" in first and '"<x>"' not in first and escaped in first
+          and first.find("fork-ro-style") < first.find("</head>") and first.find("</head>") < first.find("fork-meta") < first.find("</body>"),
+          "插入：樣式在 </head> 前、資料與腳本在 </body> 前，資料裡的 < 寫成跳脫", (first or r.stderr)[-300:])
+    check(got[1:] == [None, None, None], "插入點不齊（沒有 head、有兩個 </body>、沒有 main）：不改頁面", str(got[1:])[:200])
+
+
 def vision_command(code: Path, ws: Path, base_dir: Path) -> None:
     marker = base_dir / "vision-ran.txt"
     script = base_dir / "fake-vision"
@@ -235,6 +317,17 @@ def main() -> int:
 
         proc, port, _secret = start(code, ws, "0")
         check(health(port).get("mode") == "read-write", "前提：可寫模式的服務起得來", str(health(port)))
+        status, page = request(port, "GET", "/activity")
+        status2, text = request(port, "GET", "/activity/events")
+        try:
+            fork = json.loads(text).get("fork")
+        except ValueError:
+            fork = None
+        check(status == 200 and "fork-ro" not in page and "fork-meta" not in page and 'class="perm-group"' in page,
+              "可寫模式：監控頁是上游原樣（權限鎖在，沒有唯讀狀態列）", f"{status} {page[:80]}")
+        check(status2 == 200 and isinstance(fork, dict) and fork.get("mode") == "read-write" and fork.get("read_roots_unrestricted") is True
+              and fork.get("tools") == [] and fork.get("read_roots") == [],
+              "可寫模式：/activity/events 的 fork 資料標明可寫、不套用讀取範圍", str(fork))
         local_only(port, routes)
         if any(p == "/activity/restart" for p, _ in routes):
             hot_restart(port, proc)
@@ -242,6 +335,7 @@ def main() -> int:
 
         if any(p == "/activity/rollback" for p, _ in routes):
             read_only_routes(code, ws)
+        readonly_ui(code, ws, base_dir)
         vision_command(code, ws, base_dir)
     finally:
         for p in base._procs:

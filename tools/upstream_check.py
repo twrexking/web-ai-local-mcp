@@ -52,6 +52,9 @@ WATCHED = (
     ("server.py", "_find_project_root_for_rules"),
     ("server.py", "_build_rule_reminder_if_needed"),
     ("server.py", "health_check"),
+    ("server.py", "activity_page"),               # /activity：fork 在回 200 的頁面裡加唯讀狀態列
+    ("server.py", "activity_events"),             # /activity/events：fork 多帶一個 fork 欄位
+    ("activity_monitor.py", "render_activity_html"),   # 狀態列靠這一頁的 </head>、</body>、<main> 與幾個元素 ID
     ("server.py", "activity_restart_server"),    # /activity/restart：fork 在它前面先做本機檢查、預覽與語法檢查
     ("server.py", "_perform_hot_restart"),       # fork 包住它，在 exec 前換上新的環境變數
     ("activity_monitor.py", "is_local_only_request"),
