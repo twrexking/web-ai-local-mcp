@@ -294,8 +294,8 @@ def journey(root: Path) -> None:
     skills = b.call("list_skills", {"query": "hidden"})[1]
     info = b.health()
     check(swapped and info.get("mode") == "read-only" and info.get("read_roots") == 1 and "write_file" not in names
-          and len(names) == 9 and SKILL_CANARY not in skills and DENY in b.reads(a / "a.txt"),
-          "切回唯讀：九個工具、只剩工作區、咽喉層重新裝上（那個 skill 又讀不到了）", f"{info} {names} {skills[:80]}")
+          and len(names) == 12 and SKILL_CANARY not in skills and DENY in b.reads(a / "a.txt"),
+          "切回唯讀：十二個工具、只剩工作區、咽喉層重新裝上（那個 skill 又讀不到了）", f"{info} {names} {skills[:80]}")
 
     # ── 唯讀模式下，.env 裡的視覺命令重啟後照樣不執行 ──
     marker = root / "vision-ran.txt"

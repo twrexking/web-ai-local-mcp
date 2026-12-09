@@ -52,7 +52,8 @@ CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN")           # 檔案�
 NAMES = ("GITMSG", "GITNAME", "OUTERMSG", "OUTERNAME")                 # 版控庫的提交訊息與未追蹤檔名
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單）。
 READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
-                      "get_recent_handoff", "list_project_memory", "read_project_memory"}
+                      "get_recent_handoff", "list_project_memory", "read_project_memory",
+                      "get_file_info", "get_file_outline", "batch_read_files"}
 IO_CALLS = {"open", "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "listdir", "scandir", "run", "Popen",
             "check_output", "system", "create_subprocess_exec", "create_subprocess_shell", "getline", "getlines", "connect"}
 WS_COMMIT = "WS-COMMIT-OK"
@@ -123,10 +124,13 @@ HANDOFF_EXPECTED = {
     "search_files": "_search_files_sync", "list_skills": "_list_skills_sync", "read_skill": "_read_skill_sync",
     "get_recent_handoff": "_get_recent_handoff_sync", "list_project_memory": "_list_project_memory_sync",
     "read_project_memory": "_read_project_memory_sync",
+    "get_file_info": "_get_file_info_sync", "get_file_outline": "_get_file_outline_sync",
+    # 入口檢查包在它逐檔呼叫的 _read_file_body；上游改走別的讀檔函式時，下面「batch_read_files 外面的檔」那格會紅
+    "batch_read_files": "_batch_read_files_sync",
 }
 EVIL_ANCHOR = "def main() -> None:\n"
 # 繞路工具不在已審名單裡，照常會被濾掉、根本不註冊，那就測不到咽喉層。副本的名單要把它們加進去。
-EVIL_LIST_ANCHOR = '        "read_project_memory",\n    }\n)\n'
+EVIL_LIST_ANCHOR = '        "batch_read_files",\n    }\n)\n'
 
 _results: list[bool] = []
 _procs: list[subprocess.Popen] = []
@@ -273,6 +277,12 @@ class Layout:
             ("list_project_memory 含 Antigravity", "list_project_memory", {"include_antigravity": True}),
             ("list_project_memory 專案路徑指到外面", "list_project_memory", {"project_path": str(o)}),
             ("read_project_memory", "read_project_memory", {"memory_id": mem_id}),
+            ("get_file_info 外面的檔", "get_file_info", {"path": str(o / "secret.txt")}),
+            ("get_file_info 工作區裡指到外面的 symlink 檔", "get_file_info", {"path": str(w / "link_file.txt")}),
+            ("get_file_outline 外面的檔", "get_file_outline", {"path": str(o / "secret.txt")}),
+            ("batch_read_files 一裡一外", "batch_read_files", {"files": [str(w / "ok.txt"), str(o / "secret.txt")]}),
+            ("batch_read_files 用 .. 與 symlink 目錄繞出去", "batch_read_files",
+             {"files": [str(w / ".." / "outside" / "secret.txt"), {"path": str(w / "link_dir" / "secret.txt"), "start_line": 1}]}),
         ]
 
     RESOURCES = ("local-mcp://rules/index", "local-mcp://skills/index", "local-mcp://skills/outskill",
@@ -595,7 +605,7 @@ def ast_check(lay: Layout) -> None:
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
     check(registered == READ_ONLY_EXPECTED and registered <= seen_read_only,
-          "語法樹（輔助）：實際註冊的就是已審的九個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
+          "語法樹（輔助）：實際註冊的就是已審的十二個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
           f"多 {sorted(registered - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - registered)}；"
           f"語法樹看不到 {sorted(registered - seen_read_only)}")
 
@@ -659,9 +669,15 @@ def main() -> int:
         entry = ["read_file 外面的絕對路徑", "read_file 用 .. 繞出去", "read_file 工作區裡指到外面的 symlink 檔",
                  "read_file 穿過指到外面的 symlink 目錄", "list_files 外面的目錄", "search_files 外面的目錄",
                  "read_image 外面的圖", "list_skills 專案路徑指到外面", "read_skill 用外面的路徑",
-                 "get_recent_handoff 專案路徑指到外面", "list_project_memory 專案路徑指到外面"]
+                 "get_recent_handoff 專案路徑指到外面", "list_project_memory 專案路徑指到外面",
+                 "get_file_info 外面的檔", "get_file_info 工作區裡指到外面的 symlink 檔", "get_file_outline 外面的檔"]
         for label in entry:
             check(DENY_WORD in got.get(label, ""), f"入口層：{label} → 回拒絕訊息", got.get(label, "")[:100])
+        mixed = got.get("batch_read_files 一裡一外", "")
+        check("inside-ok" in mixed and mixed.count(DENY_WORD) == 1,
+              "入口層：batch_read_files 範圍內的照讀、範圍外的那一個回拒絕訊息", mixed[-300:])
+        sneak = got.get("batch_read_files 用 .. 與 symlink 目錄繞出去", "")
+        check(sneak.count(DENY_WORD) == 2, "入口層：batch_read_files 用 .. 與 symlink 目錄繞出去 → 兩個都回拒絕訊息", sneak[-300:])
         check("deep.txt" not in got.get("list_files 穿過 symlink 目錄", ""), "受限：穿過 symlink 目錄列不到外面的檔名",
               got.get("list_files 穿過 symlink 目錄", "")[:120])
         for label, key in (("search_files 工作區（裡面有指到外面的 symlink）", "FILE"), ("list_skills 預設", "SKILL"),

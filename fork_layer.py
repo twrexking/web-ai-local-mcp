@@ -82,6 +82,11 @@ READ_ONLY_TOOLS = frozenset(
         "get_recent_handoff",
         "list_project_memory",
         "read_project_memory",
+        # upstream v1.11–v1.12 (reviewed 2026-12-09): each reads only the file(s) it is given; the entry check
+        # covers _get_file_info_sync, _get_file_outline_sync and, per file, _read_file_body (batch_read_files)
+        "get_file_info",
+        "get_file_outline",
+        "batch_read_files",
     }
 )
 # Annotated read-only upstream, read here, and left out on purpose. Listing a name here only silences the
@@ -97,6 +102,12 @@ READ_ONLY_EXCLUDED = frozenset(
         # upstream v1.12.0: annotated read-only, but it sends prompts and files to a second Gemini account
         # using that account's Chrome cookies, and starts node / Chrome (read_guard would refuse both anyway)
         "run_local_subagents",
+        # upstream v1.11: calls _search_files_body directly (no entry check), and its 4 threads made 8 queries
+        # slower than running them one after another (2026-12-09: 2.6 s vs 1.0 s on 12 MB, see FORK-NOTES)
+        "batch_search_files",
+        # upstream v1.11: runs git rev-parse / status --short / log -n 3, which read_guard refuses, so its Git
+        # section would always be empty; the rest is list_files + rule files + memory titles
+        "inspect_project",
     }
 )
 
@@ -463,6 +474,9 @@ def read_only_instructions() -> str:
         "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
         "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
         "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
+        "To read several files you already know, use `batch_read_files` (up to 6 files or line ranges in one "
+        "call) instead of one `read_file` per turn; for a large code file, call `get_file_outline` first and "
+        "read only the line ranges you need. "
         "Never state that you changed anything on the user's machine. Deliver plans, reviews and proposed "
         "edits as text, written so the user can hand them to a local agent to carry out. "
         "If a path is refused as outside the allowed range, do not retry with another path or another tool: "
@@ -708,6 +722,11 @@ ENTRY_POINTS: tuple[tuple[str, str, str, bool], ...] = (
     ("_get_recent_handoff_sync", "get_recent_handoff", "project_path", False),
     ("_list_project_memory_sync", "list_project_memory", "project_path", False),
     ("_read_project_memory_sync", "read_project_memory", "project_path", False),
+    ("_get_file_info_sync", "get_file_info", "path", False),
+    ("_get_file_outline_sync", "get_file_outline", "path", False),
+    # batch_read_files reads each file through _read_file_body; checking there gives every refused file its own
+    # refusal inside the batch. read_file also passes through here, after its own check (a no-op second check).
+    ("_read_file_body", "batch_read_files", "target", False),
 )
 # read_skill also accepts a path in place of a skill name.
 _SKILL_KEY_PARAM = "skill_name_or_path"
@@ -774,6 +793,54 @@ def _wrap_entry(ns: dict[str, Any], name: str, action: str, param: str, as_image
     ns[name] = checked
 
 
+def _wrap_batch_read(ns: dict[str, Any]) -> None:
+    """batch_read_files: refuse the files outside the allowlist before upstream sees them. Upstream logs one
+    activity row per batch, with the first file as its target and always as ok, so a batch whose first file is
+    outside would show on /activity as an ok read of an outside path. The per-file check on _read_file_body
+    (ENTRY_POINTS) stays as a second layer."""
+    name = "_batch_read_files_sync"
+    original = ns.get(name)
+    if not callable(original):
+        INSTALL_PROBLEMS.append(f"server.py no longer defines {name}() (entry check for batch_read_files)")
+        return
+    signature = inspect.signature(original)
+    if "files" not in signature.parameters:
+        INSTALL_PROBLEMS.append(f"{name}() has no parameter files (entry check for batch_read_files)")
+        return
+
+    @functools.wraps(original)
+    def checked(*args: Any, **kwargs: Any) -> Any:
+        if not READ_GUARD_ACTIVE:
+            return original(*args, **kwargs)
+        try:
+            bound = signature.bind(*args, **kwargs)
+        except TypeError:
+            return original(*args, **kwargs)
+        files = bound.arguments.get("files")
+        if not isinstance(files, list):
+            return original(*args, **kwargs)
+        kept: list[Any] = []
+        refused: list[str] = []
+        for item in files:
+            raw = item if isinstance(item, str) else (item.get("path") if isinstance(item, dict) else None)
+            raw = str(raw or "").strip()
+            if raw:
+                denied = read_denied(ns["_resolve_path"](raw), "batch_read_files")
+                if denied:
+                    refused.append(f"=== {raw} ===\n{denied}")
+                    continue
+            kept.append(item)
+        if not refused:
+            return original(*args, **kwargs)
+        note = "\n\n".join(refused)
+        if not any(isinstance(i, (str, dict)) and (i if isinstance(i, str) else str(i.get("path") or "")).strip() for i in kept):
+            return note
+        bound.arguments["files"] = kept
+        return f"{original(*bound.args, **bound.kwargs)}\n\n{note}"
+
+    ns[name] = checked
+
+
 def _listed_once(items: list[Any], path_of: Callable[[Any], object]) -> list[Any]:
     """Inside a rule reminder: drop files that may not be read, and list a file reachable under two names
     once (AGENTS.md is often a symlink to CLAUDE.md). Anywhere else: unchanged."""
@@ -817,6 +884,7 @@ def install(ns: dict[str, Any]) -> None:
     else:
         for name, action, param, as_image in ENTRY_POINTS:
             _wrap_entry(ns, name, action, param, as_image)
+        _wrap_batch_read(ns)
 
     # Rule files and guides: never list a path the caller cannot read.
     discover_all = ns.get("discover_all")

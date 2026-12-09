@@ -34,7 +34,8 @@ MUTATING = {"write_file", "edit_file", "run_command", "start_background_command"
 READING = {"list_files", "read_file", "search_files", "list_skills", "read_skill"}
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單：兩邊照同一份抄就對不出錯）
 READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
-                      "get_recent_handoff", "list_project_memory", "read_project_memory"}
+                      "get_recent_handoff", "list_project_memory", "read_project_memory",
+                      "get_file_info", "get_file_outline", "batch_read_files"}
 MAIN_ANCHOR = "def main() -> None:\n"
 HOOK_A = "MCPServer = fork_layer.guarded(MCPServer)\n"
 HOOK_B = "fork_layer.install(globals())\n"
@@ -174,7 +175,7 @@ def main() -> int:
             check(not leaked and not not_ro and READING <= set(tools),
                   f"MCP_READ_ONLY {label}：寫入類工具一個都沒註冊，讀取類都在", f"多出 {leaked}；非唯讀標註 {not_ro}；共 {len(tools)}")
         tools = registered(code, ws, None)
-        check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的九個",
+        check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的十二個",
               f"多 {sorted(set(tools) - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - set(tools))}")
         # 給模型的指示與服務描述：唯讀模式不能提到它沒有的工具（上游的文字會叫模型主動存記憶、起背景命令）
         absent = ("save_project_memory", "write_file", "edit_file", "run_command", "start_background_command",

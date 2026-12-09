@@ -24,18 +24,21 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 
 ## 唯讀模式（2026-12-07；2026-12-08 改成名單制）
 
-預設唯讀。唯讀模式只註冊這九個工具，其餘的在網頁端的工具清單裡沒有，硬呼叫會回未知工具：
+預設唯讀。唯讀模式只註冊這十二個工具，其餘的在網頁端的工具清單裡沒有，硬呼叫會回未知工具：
 
-`list_files`、`read_file`、`read_image`、`search_files`、`list_skills`、`read_skill`、`get_recent_handoff`、`list_project_memory`、`read_project_memory`
+`list_files`、`read_file`、`read_image`、`search_files`、`list_skills`、`read_skill`、`get_recent_handoff`、`list_project_memory`、`read_project_memory`、`get_file_info`、`get_file_outline`、`batch_read_files`（後三個 2026-12-09 加，上游 v1.11–v1.12）
 
 一個工具要同時符合兩件事才會被註冊：上游把它標成唯讀，**而且**名字在 `fork_layer.py` 的 `READ_ONLY_TOOLS` 裡。
 名單上每一個都是讀過程式才列的。所以：
 
 - 寫檔、跑命令、存記憶的工具（`write_file`、`edit_file`、`run_command`、`start_background_command`、`stop_background_job`、`save_project_memory`、`run_admin_command`）不註冊，就算開了 `MCP_ALLOW_GUI_SUDO` 也一樣。
 - 上游之後新增的工具預設不出現，不管上游把它標成什麼。啟動時會印一行 `NEW tool(s) annotated read-only but not reviewed yet`，點名還沒看過的。
-- 讀過、決定不要的寫在 `READ_ONLY_EXCLUDED`，啟動時就不再提它。現在有三個：
+- 讀過、決定不要的寫在 `READ_ONLY_EXCLUDED`，啟動時就不再提它。現在有六個：
   - `get_background_job`、`list_background_jobs`：唯讀模式起不了背景工作，沒有東西可查。2026-12-08 之前這兩個有註冊（工具數從 11 變 9）。
   - `capture_simulator`（上游 v1.7.x）：上游標成唯讀，實際會建目錄、刪舊截圖、起 `xcrun simctl`、寫 PNG。
+  - `run_local_subagents`（上游 v1.12.0）：拿第二個 Gemini 帳號的 Chrome cookie 把提示與檔案送出去，還會起 node／Chrome。
+  - `batch_search_files`（上游 v1.11）：直接呼叫 `_search_files_body`，不經入口檢查；而且 4 執行緒反而比逐支慢（2026-12-09 實測，見「效率紀錄」小節）。
+  - `inspect_project`（上游 v1.11）：跑的 git 命令不在 `read_guard._GIT_ARGV` 裡，唯讀模式下 Git 那段一定空白；其餘就是列目錄＋規則檔＋記憶標題，用既有工具做得到。
 
 開關是環境變數 `MCP_READ_ONLY`，寫在 `.env`：
 
@@ -58,8 +61,8 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 - **`/activity/restart`**（監控頁的「熱重啟」）：可用，而且會套用目前的 `.env`，見下一節。
 - **上游 v1.12.0 合併（2026-12-09）**：
   - 新路由 `/activity/permission`、`/activity/confirm-mode`、`/activity/approval`、`/scripts/gemini-mcp-auto-resume.user.js` 都先過 `is_local_only_request`（POST 另要同源）。前三條改的是權限檔位、高危確認開關與待批准佇列，唯讀模式本來就沒有寫入工具，不會因此變寬，不進 `route_refusal()`。
-  - `run_local_subagents` 列入 `READ_ONLY_EXCLUDED`：會拿第二個 Gemini 帳號的 Chrome cookie 把提示與檔案送出去，還會起 node／Chrome。
-  - `batch_read_files`、`batch_search_files`、`get_file_info`、`get_file_outline`、`inspect_project` 還沒決定，啟動時照樣點名。要開之前得先知道：兩支批次工具呼叫的是上游新拆出的 `_read_file_body`、`_search_files_body`，不經過 `ENTRY_POINTS` 包裝的 `_read_file_sync`、`_search_files_sync`。範圍外的路徑只剩咽喉層會擋。照程式碼推（還沒實測）：搜尋時 `os.walk` 吞掉 PermissionError，回的是「未找到匹配内容」；讀檔時回的是一般的「读取文件失败」。兩種都不會說「不在可讀範圍」。`inspect_project` 跑的 git 命令（`rev-parse`、`status --short`、`log -n 3`）不在 `read_guard._GIT_ARGV` 裡，唯讀模式下 git 那段會整段空白。
+  - 新工具的決定：開 `get_file_info`、`get_file_outline`、`batch_read_files`，排除 `run_local_subagents`、`batch_search_files`、`inspect_project`（理由在上面排除清單）。
+  - `batch_read_files` 的入口檢查分兩層：`_wrap_batch_read()` 先把範圍外的檔挑出來各回一句拒絕、只把範圍內的交給上游（全在範圍外就不呼叫上游）；`_read_file_body` 也在 `ENTRY_POINTS` 裡，當第二層。要先挑的原因：上游整批只記一筆活動紀錄，目標是第一個檔、狀態固定 ok，第一個檔在範圍外時監控頁會出現一筆「範圍外、成功」（2026-12-09 測試抓到）。突變：只拿掉第一層，只有活動紀錄那格紅、拒絕訊息照樣出現；兩層都拿掉，三格紅。
 
 ### 熱重啟會重新讀 `.env`（2026-12-08）
 
@@ -141,7 +144,7 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 
 ### 兩層
 
-1. **入口**：模型給路徑的九個函式（`fork_layer.ENTRY_POINTS`）外面包一層檢查，不在範圍內就回一句「不在允許讀取的範圍內」，上游的程式不會被執行，活動紀錄記成 denied 並印在終端機上。
+1. **入口**：模型給路徑的十二個函式（`fork_layer.ENTRY_POINTS`，另加 `batch_read_files` 的批次層）外面包一層檢查，不在範圍內就回一句「不在允許讀取的範圍內」，上游的程式不會被執行，活動紀錄記成 denied 並印在終端機上。
    這層是照函式的名字包的。名字整個不見、或少了路徑參數時，唯讀模式會拒絕啟動；但上游若讓工具改走另一個新函式、舊名字還留著，啟動時看不出來，那個工具就只剩下面的咽喉層在擋（內容一樣讀不到，只是回的是上游的錯誤訊息、活動紀錄會記成 ok）。這種情況由測試抓：`test_read_roots.py` 有一格核對每個工具把工作丟給哪個函式。
 2. **咽喉**（`read_guard.py`）：在替遠端請求做事的期間，所有開檔、列目錄、開 sqlite、起子行程都會被檢查，不在範圍內就當成讀不到。skill、記憶、Antigravity 紀錄這些工具自己去掃家目錄的路徑靠這一層。被擋的每一次在 `mcp-server.log` 留一行 `[read-guard] blocked …`（只有路徑，沒有內容）。
 
@@ -200,6 +203,22 @@ POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` �
 
 什麼時候合：要讓網頁 AI 審東西之前，或上游出了想要的功能；平常不用追，但間隔不要超過兩週，差太多時第 4 步要讀的東西會變多。
 
+### 效率紀錄：上游 v1.11 的批次工具（2026-12-09 實測）
+
+量法：測試副本、`MCP_READ_ONLY=0`，直接呼叫內部函式，5 次取中位數；語料 `~/git/myharness/docs`（12 MB），查詢用不會命中的字串，讓每一支都掃完整棵樹（會命中的字串找到 20 筆就提前結束，數字不能比）。
+
+| 做法 | 耗時 |
+|---|---|
+| `_search_files_body` 1 支 | 143 ms |
+| 8 支逐一跑 | 1,049 ms |
+| `batch_search_files` 8 支（4 執行緒） | 2,636 ms |
+| 對照：走一次目錄樹、8 個字串合成一個正規式、同樣的逐行讀法 | 164 ms |
+| 只走目錄樹＋二進位判斷 | 7 ms |
+
+時間幾乎都花在 Python 逐行讀加比對，吃 CPU、受 GIL 限制，開執行緒互搶。整個 myharness 也一樣（逐支 2,979 ms、批次 4,012 ms）。`batch_read_files` 讀 6 個檔 3.1 ms，逐支 3.4 ms，本機沒差；它的預算是「剩餘預算 ÷ 剩餘檔數」逐個往後分：大檔排第一只分到 21.8 KB（整批 64 KB 只用掉 41 KB），排最後則被按位元組硬切，`继续读取请传 start_line=` 那行提示被切掉。
+
+同日的活動紀錄（2026-12-07～09，43 場、310 次讀取）：本機每次 2 ms（中位數）；同一場連續兩次呼叫的間隔中位數 1.0 秒、p75 10 秒、p90 42 秒。批次省的是模型那邊的來回，不是本機時間。
+
 ## 測試
 
 ```bash
@@ -209,7 +228,7 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 
 | 檔 | 驗什麼 |
 |---|---|
-| `test_read_only.py` | 唯讀開關各種值、工具恰好九個、指示與描述、啟動自檢（沒審過的工具、繞過註冊的工具、入口函式改名或少參數、兩個接點各自不見） |
+| `test_read_only.py` | 唯讀開關各種值、工具恰好十二個、指示與描述、啟動自檢（沒審過的工具、繞過註冊的工具、入口函式改名或少參數、兩個接點各自不見） |
 | `test_rule_reminder.py` | 工作區就是 repo 時的規則提醒、symlink 去重 |
 | `test_read_roots.py` | 允許清單：判準單元、咽喉層單元、金絲雀（起真的服務把每個入口打一遍，回傳出現範圍外的唯一字串就是漏了）、故意不照慣例寫的工具 |
 | `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下的 rollback、`LOCAL_MCP_VISION_CMD` 不被執行 |
