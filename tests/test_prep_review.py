@@ -5,7 +5,8 @@
 （只回 /health 與 /activity/events），所以不碰這個 repo 的 .env、不連真的服務。判準本身（.env 怎麼解析、路徑在不在範圍內）
 用的是 repo 裡的 fork_layer 與 safety，跟服務同一份。
 
-驗得到：提示檔的路徑怎麼抽；五段檢查各自會紅；服務與設定不一致（數目不同、數目相同但內容不同、模式不同、沒在跑）；
+驗得到：提示檔的路徑怎麼抽；五段檢查各自會紅；服務與設定不一致（數目不同、數目相同但內容不同、模式不同、不限範圍、沒在跑）；
+        經過指到外面的符號連結目錄要點名，系統別名式的連結（/tmp → /private/tmp 那種）不算；可寫模式不照設定的根判範圍；
         分批清單的每一批守不守上限（用跟工具不同的寫法重算）。
 驗不到：真的服務在 P1 之後回的 fork 欄位長相（這裡照 fork_layer._fork_ui_meta 的鍵名造）。
 
@@ -81,6 +82,11 @@ def run(home: Path, *args: str) -> tuple[int, str]:
     env.update(HOME=str(home), PYTHONDONTWRITEBYTECODE="1")
     r = subprocess.run([PY, "-B", str(TOOL), *args], env=env, capture_output=True, text=True, timeout=60, cwd=str(home))
     return r.returncode, r.stdout + r.stderr
+
+
+def line_with(out: str, needle: str) -> str:
+    """輸出裡含 needle 的那一行（斷言要看的是那一條訊息自己，不是全文）；沒有回空字串。"""
+    return next((ln for ln in out.splitlines() if needle in ln), "")
 
 
 def fill(path: Path, n_bytes: int) -> Path:
@@ -187,6 +193,25 @@ def checks(root: Path) -> None:
         write_env(LOCAL_MCP_WORKSPACE=str(ws), MCP_READ_ROOTS=str(extra))
         prompt = write_prompt(good_prompt)
 
+        # ── [2] 補：經過指到外面的符號連結「目錄」；系統別名式的連結（/tmp → /private/tmp）不算 ──
+        (ws / "linkdir").symlink_to(outside)
+        alias_parent = root / "sys"
+        (alias_parent / "private" / "tmp").mkdir(parents=True)
+        fill(alias_parent / "private" / "tmp" / "out.txt", 200)
+        (alias_parent / "tmp").symlink_to(alias_parent / "private" / "tmp")
+        prompt = write_prompt(f"請讀 {ws}/linkdir/secret.txt、{outside}/secret.txt、{alias_parent}/tmp/out.txt\n")
+        rc, out = run(home, "check", str(prompt), "--env", str(env_file), "--no-live")
+        through = line_with(out, f"不在可讀範圍內：{ws}/linkdir/secret.txt")
+        check(rc == 1 and f"經過符號連結 {ws}/linkdir" in through and str(Path(os.path.realpath(outside / "secret.txt"))) in through,
+              "要讀的路徑經過指到外面的符號連結目錄：點名那個連結與實際位置", out[-900:])
+        plain = line_with(out, f"不在可讀範圍內：{outside}/secret.txt")
+        check(plain != "" and "符號連結" not in plain, "對照：範圍外的普通路徑不寫符號連結", plain or out[-600:])
+        alias = line_with(out, f"不在可讀範圍內：{alias_parent}/tmp/out.txt")
+        check(alias != "" and "符號連結" not in alias,
+              "對照：經過的連結指在自己所在目錄底下（像 /tmp → /private/tmp）不算指出去", alias or out[-600:])
+        (ws / "linkdir").unlink()
+        prompt = write_prompt(good_prompt)
+
         # ── [3] 寫了不要讀、其實在範圍內 ──
         prompt = write_prompt(good_prompt.replace(f"{outside}/deep/", f"{ws}/sub/deep.md"))
         rc, out = run(home, "check", str(prompt), "--env", str(env_file))
@@ -207,6 +232,12 @@ def checks(root: Path) -> None:
         write_env(LOCAL_MCP_WORKSPACE=str(ws), MCP_READ_ROOTS=str(extra), MCP_READ_ONLY="0")
         rc, out = run(home, "check", str(prompt), "--env", str(env_file), "--no-live")
         check(rc == 1 and "可寫模式" in out, "可寫模式：exit 1", out[:400])
+        prompt = write_prompt(good_prompt + f"再讀 {outside}/secret.txt\n")
+        rc, out = run(home, "check", str(prompt), "--env", str(env_file), "--deny", str(outside), "--no-live")
+        check(rc == 1 and "不在可讀範圍內" not in out and "可寫模式不套用讀取範圍" in out and f"讀得到：{outside}" in out
+              and f"讀得到：{bridge}/.env" in out and "都讀不到" not in out,
+              "可寫模式：第 2 段不照設定的根判範圍外、第 4 段講明不套用並逐個列出讀得到", out[-900:])
+        prompt = write_prompt(good_prompt)
         write_env(LOCAL_MCP_WORKSPACE=str(ws), MCP_READ_ROOTS="*")
         rc, out = run(home, "check", str(prompt), "--env", str(env_file), "--no-live")
         check(rc == 1 and "✗ MCP_READ_ROOTS=*" in out, "MCP_READ_ROOTS=*：exit 1，這一條本身標成不通過（不是靠後面「該擋的都讀得到」才紅）", out[:400])
@@ -242,6 +273,18 @@ def checks(root: Path) -> None:
         rc, out = run(home, "check", str(prompt), "--env", str(env_file))
         check(rc == 1 and "服務生效的根跟這份設定不一樣" in out and str(Path(os.path.realpath(outside))) in out and "重启服务" in out,
               "數目相同但內容不同（換了評估對象還沒重啟）：exit 1、點名差在哪", out[-600:])
+        in_sync()
+        service.health["read_roots"] = "unrestricted"
+        service.fork.update(read_roots_unrestricted=True, read_roots=[])
+        rc, out = run(home, "check", str(prompt), "--env", str(env_file))
+        check(rc == 1 and "服務目前不限讀取範圍（MCP_READ_ROOTS=*），這份設定是 2 個根" in out and "設定有、服務沒有" not in out
+              and "重启服务" in out, "服務不限範圍、設定有根：講明服務不限，不寫成「服務沒有 N 個根」；請使用者重啟", out[-600:])
+        in_sync()
+        service.health["mode"] = "read-write"
+        service.fork.update(read_roots_unrestricted=True, read_roots=[])
+        rc, out = run(home, "check", str(prompt), "--env", str(env_file))
+        check(rc == 1 and "服務的存取模式是 read-write" in out and "服務目前不限讀取範圍" not in out,
+              "服務是可寫模式（本來就不限範圍）：只報模式不同，不重複報範圍", out[-600:])
         in_sync()
         service.health["mode"] = "read-write"
         rc, out = run(home, "check", str(prompt), "--env", str(env_file))

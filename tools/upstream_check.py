@@ -140,6 +140,9 @@ def assigned_source(source: str | None, tree: ast.Module | None, name: str) -> s
     for node in tree.body:
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
             return ast.get_source_segment(source, node)
+        # 帶型別標註的寫法（`_X: bool = False`）：上游哪天加了標註，不能報成「已經沒有」
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            return ast.get_source_segment(source, node)
     return None
 
 

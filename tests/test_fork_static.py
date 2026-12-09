@@ -84,6 +84,15 @@ def watch_list() -> None:
     check("_perform_hot_restart" in doc and ("server.py", "_perform_hot_restart") in uc.WATCHED,
           "FORK-NOTES 說會提醒的 _perform_hot_restart 真的在監看名單裡")
 
+    # 上游替監看的名稱加型別標註時（`_X: bool = False`）不能報成「上游已經沒有」（2026-12-09 Gemini 核對指出）
+    sample = "_PLAIN = 1\n_TYPED: bool = False\n_BARE: int\ndef _FUNC():\n    _INNER = 2\n"
+    tree = uc.parse(sample)
+    got = {name: uc.assigned_source(sample, tree, name) for name in ("_PLAIN", "_TYPED", "_BARE", "_FUNC", "_INNER", "_NONE")}
+    check(got["_PLAIN"] == "_PLAIN = 1" and got["_TYPED"] == "_TYPED: bool = False" and got["_BARE"] == "_BARE: int",
+          "assigned_source：一般賦值、帶型別標註的賦值、只有標註，都找得到", str(got))
+    check(got["_FUNC"] is None and got["_INNER"] is None and got["_NONE"] is None,
+          "assigned_source：函式名、函式裡的區域變數、不存在的名字都不算", str(got))
+
 
 def start_sh_functions(tmp: Path) -> None:
     text = (SRC / "start.sh").read_text(encoding="utf-8")

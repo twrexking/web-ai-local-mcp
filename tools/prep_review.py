@@ -95,6 +95,22 @@ def paths_in_prompt(text: str) -> tuple[list[str], list[str]]:
     return to_read, [p for p in no_read if p not in to_read]
 
 
+def escaping_link(path: Path) -> Path | None:
+    """path 本身或它的上層目錄裡，第一個「實際位置不在自己所在目錄底下」的符號連結；沒有回 None。
+    /tmp → /private/tmp 這類系統別名指的地方還在 / 底下，不算；工作區裡指到工作區外面的才算。"""
+    for part in (path, *path.parents):
+        try:
+            if not part.is_symlink():
+                continue
+            target = Path(os.path.realpath(part))
+            home = Path(os.path.realpath(part.parent))
+        except OSError:
+            continue
+        if target != home and home not in target.parents:
+            return part
+    return None
+
+
 def looks_binary(path: Path) -> bool:
     try:
         with open(path, "rb") as fh:
@@ -180,7 +196,8 @@ def cmd_check(args: argparse.Namespace) -> int:
         report.warn(f"MCP_READ_ROOTS 這一項不是絕對路徑，被忽略了：{item}")
 
     def inside(path: object) -> bool:
-        return safety.path_in_roots(path, roots)
+        # 可寫模式不套用讀取範圍（跟 MCP_READ_ROOTS=* 一樣，什麼都讀得到）
+        return safety.path_in_roots(path, roots if read_only else None)
 
     to_read, no_read = paths_in_prompt(prompt.read_text(encoding="utf-8", errors="replace"))
     prompt_abs = str(prompt.resolve())
@@ -200,7 +217,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             report.warn(f"提到的這個目錄不在可讀範圍內：{raw}（它底下有 {len(named_below)} 個被點名的路徑在範圍內。"
                         "只是在講專案位置就沒事；要它讀整個目錄的話得加根）")
         elif not inside(path):
-            moved = f"（實際位置 {real}，是符號連結指出去的）" if str(real) != str(path.resolve()) or path.is_symlink() else ""
+            link = escaping_link(path)
+            moved = ("" if link is None else f"（實際位置 {real}，是符號連結指出去的）" if link == path
+                     else f"（實際位置 {real}，經過符號連結 {link}）")
             report.bad(f"不在可讀範圍內：{raw}{moved}　→ 要給它讀，MCP_READ_ROOTS 加 {real}")
         elif path.is_file() and secrets_guard.is_protected_secret_file(path):
             report.bad(f"是隔離的密鑰檔，服務不會給讀，也不該送審：{raw}")
@@ -223,7 +242,8 @@ def cmd_check(args: argparse.Namespace) -> int:
 
     bridge_dir = env_path.resolve().parent
     must_deny = [str(bridge_dir / name) for name in ALWAYS_DENY] + [os.path.expanduser(p) for p in args.deny]
-    print(f"\n[4] 不該讀得到的路徑（服務自己的 {len(ALWAYS_DENY)} 個檔" + (f"，加上 --deny 給的 {len(args.deny)} 個" if args.deny else "") + "）")
+    print(f"\n[4] 不該讀得到的路徑（服務自己的 {len(ALWAYS_DENY)} 個檔" + (f"，加上 --deny 給的 {len(args.deny)} 個" if args.deny else "") + "）"
+          + ("：可寫模式不套用讀取範圍，全都讀得到" if not read_only else ""))
     leaked = [p for p in must_deny if inside(p)]
     for p in leaked:
         report.bad(f"讀得到：{p}")
@@ -248,7 +268,11 @@ def cmd_check(args: argparse.Namespace) -> int:
             if health.get("mode") != want_mode:
                 same = False
                 report.bad(f"服務的存取模式是 {health.get('mode')}，這份設定是 {want_mode}")
-            if fork is not None and isinstance(fork.get("read_roots"), list) and roots is not None and read_only:
+            if fork is not None and fork.get("read_roots_unrestricted") is True and roots is not None and read_only:
+                if same:   # 模式不同已經報過；可寫的服務本來就不限範圍
+                    same = False
+                    report.bad(f"服務目前不限讀取範圍（MCP_READ_ROOTS=*），這份設定是 {len(roots)} 個根")
+            elif fork is not None and isinstance(fork.get("read_roots"), list) and roots is not None and read_only:
                 live_roots = {str(x) for x in fork["read_roots"]}
                 want_roots = {str(r) for r in roots}
                 if live_roots != want_roots:
