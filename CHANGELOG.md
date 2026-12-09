@@ -2,6 +2,105 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v1.12.0] - 2026-12-09
+
+### Added
+- **三层组合方案解决子代理唤醒回合丢失本地 MCP 通道**：
+  - **第一层前端自动续接脚本 (`scripts/gemini-mcp-auto-resume.user.js`)**：监听 `gemini.google.com` 回复末尾的 `[NEED_MCP_RESUME]` 握手标记，自动触发 `@Web AI Local MCP` 应用选择、填入 `继续` 并发送，内置右下角开关状态胶囊、指纹去重、冷却期与连续触发上限；同步在 `server.py` 新增仅限本机访问的一键安装路由 `GET /scripts/gemini-mcp-auto-resume.user.js`。
+  - **第二层协议级指令增强 (`server.py`)**：强化 `SERVER_INSTRUCTIONS`，引导跨轮保持 `Web AI Local MCP` 活跃、丢失通道时输出 `[NEED_MCP_RESUME]`，并优先调用 `run_local_subagents` 进行同回合并发子代理调度。
+  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从 `img-gen-cli` 无头 Chrome 账号 2 (`acct-2`) 提取完整 `.google.com` / `gemini.google.com` Cookie 并基于 `gemini-webapi` 并发调度最多 5 个临时子代理，纯消耗账号 2 网页订阅额度，不调用 API Key，也不混入 `jev-cli` 流程；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
+
+## [v1.11.1] - 2026-12-09
+
+### Fixed
+- **Shell 高危命令与安全解析深度加固 (`safety.py`)**：
+  - 完整重构引号感知分词器、嵌套命令替换、算术展开 `$((...))` / 独立 `((...))`、参数展开 `${...}`、Heredoc、POSIX 续行折叠与交互式 stdin 上下文状态机。
+  - 修复 `case`、`[[ ... ]]`、`for`/`select`、`time`、`coproc`/`function`/`repeat`、extglob `!(...)`、显式 `0<` 重定向、`sh -c -` 选项终止符、`env -S` 拆分转义及 GNU `getopt_long` 长选项前缀在边界组合下的高危命令绕过问题，同时保持常见安全算术与常规开发命令零误报。
+- **`/activity` 窄屏排版与权限锁并发状态修复 (`activity_monitor.py`)**：
+  - 优化 `<= 760px` 窄屏下面板标题栏换行与间距布局，消除按钮挤压与文字截断。
+  - 为 `setPermissionMode` 与 `fetchEvents` 引入切换计数与版本号同步状态机，防止权限模式切换瞬间被旧轮询响应回滚。
+- **交互式后台任务与审批流稳定性修复 (`server.py`)**：
+  - 加固 `send_job_input` 跨行缓冲、管道写入与高危确认超时处理，修复流式输出和文件操作边界异常。
+
+## [v1.11.0] - 2026-12-09
+
+### Added
+- **Agent 读改提效三件套**：
+  - `read_file` 支持负数 `start_line` 倒序读取文件末尾行，例如 `start_line=-80` 直接读取最后 80 行。
+  - 新增只读工具 `get_file_info`，返回文件体积、修改时间、总行数、换行符风格、编码及二进制判定。
+  - 新增零依赖只读工具 `get_file_outline` 及 `code_outline.py` 模块，Python 采用标准库 `ast`，Swift、TypeScript、JavaScript、Go、Rust、Markdown 采用轻量解析提取符号与起止行号，支持 `max_symbols` 截断。
+  - `edit_file` 与 `batch_edit_files` 新增可选参数 `expected_replacements`、`start_line`、`end_line`，支持行号范围限定并在命中数不符时直接拒绝。
+- **命令执行增强**：
+  - `run_command` 新增 `auto_background` 参数，超时不强杀子进程并无缝转为后台任务返回 `job_id`。
+  - `run_command` 新增 `output_mode="digest"` 摘要模式，针对 `xcodebuild`、`swift test`、`pytest`、`npm test` 折叠编译噪音，只保留错误、警告与失败摘要。
+  - `start_background_command` 新增 `interactive=True` 保留标准输入管道，配套新增 `send_job_input` 向交互式后台任务写入输入。
+- **`/activity` 实时智能摘要、高危命令确认与全板块默认收起**：
+  - 顶部新增实时「现在在做什么」智能摘要卡，基于最近 10 分钟活跃日志零延迟判定当前阶段、改动文件、增删行数、后台任务与 Swarm 进度，并优先高亮可点击跳转的异常信号。
+  - 权限锁升级为四档并整合高危确认模式：「全权限」全自动放行读写与全部命令，「高危确认」仅对 `git push`、`git reset --hard`、`rm`、删分支等高危命令弹出顶部确认卡片并带超时自动拒绝，「仅改代码」禁止命令，「只读锁」仅允许读取。
+  - 优化 `/activity` 顶栏交互与窄屏层级：权限锁与视图筛选标签采用不同视觉形态避免误点，主题与快捷按钮增加边框底色，热重启成功 Toast 移至顶部居中醒目展示，窄屏展开菜单按「权限控制 / 快捷操作 / 筛选与搜索 / 数据面板 / 项目」分层排版。
+  - 主活动流、变更统计、耗时与高频工具、输出产物、Swarm 协作板及实时摘要卡统一支持默认收起与手动展开，状态持久化至 `localStorage`。
+
+### Fixed
+- **底座安全与稳定性加固**：
+  - 补全 `activity_restart_server` 热重启语法预检，覆盖 `server.py`、`activity_monitor.py`、`skills_scanner.py`、`safety.py`、`secrets_guard.py`、`project_memory.py` 与 `code_outline.py`。
+  - `_perform_rollback_sync` 新增祖先目录符号链接递归检查，并在快照中记录规范解析路径，防止通过父目录符号链接逃逸回滚。
+  - `run_command` 改用有界流式输出缓冲替代无上限 `proc.communicate()`，避免大输出触发内存尖峰。
+  - 修复 `_read_file_sync` 与 `_search_files_sync` 无条件记录 `status="ok"` 的问题，失败与拦截记录现可正确进入「仅报错」筛选。
+  - 修复 `_write_file_sync` 与 `_edit_file_sync` 在释放文件锁后才登记回滚快照的竞态问题，确保并发写入下 `after_sha256` 顺序一致。
+  - `get_background_job` 与 `list_background_jobs` 的磁盘日志读写与事件记录迁移至工作线程，避免阻塞 asyncio 事件循环。
+  - 修复 `archive_old_logs_locked` 异常重试可能产生重复归档行的问题，改为读取去重后原子替换。
+  - 为 `list_files`、`read_file`、`search_files`、`list_background_jobs` 及记忆工具补齐 `session_id`、`client_name` 透传与后台任务完成通知。
+  - `_edit_file_sync` 与 `_batch_edit_files_sync` 新增二进制文件与非 UTF-8 拦截，防止静默损坏二进制内容。
+
+## [v1.10.2] - 2026-12-09
+
+### Improved
+- **深色模式高对比度升级**：大幅提升 `/activity` 监控页深色主题的主文字、次要说明、时间戳、搜索占位符、未激活按钮及卡片边框对比度，调整深色模式字体渲染与卡片层级，让白色文字与暗色背景的区分更清晰锐利。
+- **窄分屏顶栏可折叠收起**：当浏览器分屏窗口宽度 `<= 720px` 时，监控页顶部的权限锁、搜索栏、面板切换与项目筛选栏默认收纳至顶栏右侧的紧凑菜单图标中，仅保留单行极简标题栏，释放大片垂直预览空间；若当前处于筛选、搜索、暂停或非全权限状态，菜单图标右上角会显示小圆点提醒，按 `Esc` 或再次点击即可收起。
+
+### Fixed
+- **修复窄屏下协作板与统计面板提示文字被截断**：为 `.panel-card` 内的提示说明取消强制单行不换行并启用自动折行，解决窄分屏下 Swarm 协作板等面板小字超出右边界显示不全的问题。
+- **补齐工具中文标签**：为监控页事件卡片补齐 `batch_edit_files`「批量修改」、`worktree_manage`「隔离分支」、`swarm_board`「Swarm 协作板」与 `hot_restart`「服务热重启」的中文标签映射。
+
+## [v1.10.1] - 2026-12-08
+
+### Fixed
+- **修复热重启缺少成功与失败反馈**：`/health` 与 `/activity/events` 新增返回 `version` 与 `boot_id`，监控页顶栏实时展示当前版本号；点击「重启服务」新增非阻塞浮动 Toast 提示，探测到新进程 `boot_id` 后自动刷新页面并在刷新后弹出绿色「服务已热重启成功 · vX.Y.Z」确认，失败或超时则弹出醒目红色错误提示；`/activity/restart` 重启前语法预检同步覆盖 `server.py`、`activity_monitor.py` 与 `skills_scanner.py`。
+- **细节安全加固**：`batch_edit_files` 改为严格 UTF-8 解码，遇到非 UTF-8 文件直接取消整批修改以防静默乱码；收紧 `_GIT_REF_RE` 正则禁止前导 `-`。
+
+### Improved
+- **监控页空闲轮询 O(1) 缓存**：`activity_monitor.py` 引入状态版本号 `_STATE_VERSION` 与快照缓存 `_SNAPSHOT_CACHE`，当无新事件、改名或回滚发生时，`/activity/events` 每 2 秒轮询直接命中缓存，避免重复复制事件与重算统计。
+- **Agent 端编辑与速览提效**：`edit_file` 与 `batch_edit_files` 在 `old_text` 未匹配时自动定位并附上最接近行号与上下文片段（自动脱敏），减少无效重读轮次；`inspect_project` 头部新增返回当前 MCP 版本号与实时权限模式。
+
+## [v1.10.0] - 2026-12-08
+
+### Added
+- **零外部 CLI 依赖原生 Swarm 协作工具集**：
+  - `batch_edit_files`：单次原子批量修改最多 8 处跨文件编辑，按规范路径排序加锁防死锁，全量内存校验通过后才落盘，写盘中途出错自动回滚，并为每个修改文件生成独立的一键撤销快照。
+  - `worktree_manage`：安全的 Git Worktree 隔离管理工具，支持只读 `list` / `diff` 与需编辑权限的 `create` / `merge` / `remove`，严格限定在 `<repo_parent>/.web-ai-worktrees/` 与 `swarm/<name>` 分支范围，合并冲突时自动 `merge --abort` 保持主仓库干净。
+  - `swarm_board` 与监控页「Swarm 协作板」面板：内置轻量共享任务板与追加式消息板，`status` 只读、`init` / `update_task` / `post` / `clear` 需编辑权限，在 `/activity` 顶部可一键展开实时查看任务分工、状态进度与 `@mention` 协作流。
+  - 内置 `swarm-mode` Skill：`skills/swarm-mode/SKILL.md` 随仓库内置并由 `skills_scanner.py` 自动发现，提供 Coordinator 分工、并行子代理、原子落盘与独立 `@verifier` 审查的标准工作流。
+
+### Fixed
+- **修复 `/activity` 窄屏显示错位**：修复窄分屏下事件卡片 `.card-head` 右侧挤压左侧导致文件名竖排折行的问题，修复「耗时与高频工具」面板在窄屏下溢出 `.panel-card` 右边界的问题，并补充 `hot_restart` 的中文标签「服务热重启」。
+
+## [v1.9.0] - 2026-12-08
+
+### Added
+- **实时三档权限锁与拦截审计**：新增 `LOCAL_MCP_PERMISSION_MODE` 与本机同源保护路由 `POST /activity/permission`，支持在监控页顶栏无需重启实时切换「全权限」「仅改代码」「只读锁」三档模式。`仅改代码` 拦截所有终端命令，`只读锁` 拦截所有写文件、保存记忆与命令操作；每次拦截均会在监控页记录醒目的红色「已拦截」审计卡片。
+- **网页端提速聚合三件套**：
+  - `inspect_project`：单次调用返回项目技术栈标识、Git 分支与未提交改动摘要、精简目录树、规范文档入口与近期项目记忆标题。
+  - `batch_search_files`：单轮最多并发 8 组关键词或正则搜索，支持字符串或精细参数对象，内置 48 KB 输出上限。
+  - `batch_read_files`：单轮最多同时读取 6 个文件或行区间，自动按总字节预算均衡分配。
+
+## [v1.8.1] - 2026-12-08
+
+### Fixed
+- **修复品牌图标 `assets/icon.png` 缩放偏移与缓存未刷新问题**：改用 4× 超采样纯 RGBA 渲染生成满版 128×128 透明圆角 PNG，彻底消除旧版 Quick Look 缩略图导致的左上角缩印白底问题；监控页顶部品牌 Logo 改为内联高清矢量 SVG，并为 `/favicon.png` 链接增加版本参数打破浏览器旧缓存。
+
+### Improved
+- **深色模式视觉精修**：将监控页深色主题重构为中性曜石黑与哑光锌灰层级，加入顶部柔和靛紫环境光、卡片顶部极细高光、更克制的语义徽章与柔和翡翠/玫红 Diff 配色，并启用等宽数字对齐。
+
 ## [v1.8.0] - 2026-12-08
 
 ### Added

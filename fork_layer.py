@@ -94,6 +94,9 @@ READ_ONLY_EXCLUDED = frozenset(
         # upstream v1.7.x: annotated read-only, but it creates a directory, deletes old screenshots, runs
         # `xcrun simctl` and writes a PNG (read_guard would refuse the xcrun call anyway)
         "capture_simulator",
+        # upstream v1.12.0: annotated read-only, but it sends prompts and files to a second Gemini account
+        # using that account's Chrome cookies, and starts node / Chrome (read_guard would refuse both anyway)
+        "run_local_subagents",
     }
 )
 

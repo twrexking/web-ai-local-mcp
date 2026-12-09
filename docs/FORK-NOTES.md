@@ -56,6 +56,10 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 - **`LOCAL_MCP_VISION_CMD`**（上游 v1.7.0：`read_image` 把圖交給一支本機命令去看）：唯讀模式忽略這個設定，啟動時印一行說明。那支命令通常是另一個雲端模型的命令列工具，等於把圖再送到別處。
 - **`/activity/rollback`**（監控頁的「撤銷改動」）：唯讀模式一律回 403。它能還原的只有 `write_file`、`edit_file` 留下的快照，唯讀模式本來就沒有。
 - **`/activity/restart`**（監控頁的「熱重啟」）：可用，而且會套用目前的 `.env`，見下一節。
+- **上游 v1.12.0 合併（2026-12-09）**：
+  - 新路由 `/activity/permission`、`/activity/confirm-mode`、`/activity/approval`、`/scripts/gemini-mcp-auto-resume.user.js` 都先過 `is_local_only_request`（POST 另要同源）。前三條改的是權限檔位、高危確認開關與待批准佇列，唯讀模式本來就沒有寫入工具，不會因此變寬，不進 `route_refusal()`。
+  - `run_local_subagents` 列入 `READ_ONLY_EXCLUDED`：會拿第二個 Gemini 帳號的 Chrome cookie 把提示與檔案送出去，還會起 node／Chrome。
+  - `batch_read_files`、`batch_search_files`、`get_file_info`、`get_file_outline`、`inspect_project` 還沒決定，啟動時照樣點名。要開之前得先知道：兩支批次工具呼叫的是上游新拆出的 `_read_file_body`、`_search_files_body`，不經過 `ENTRY_POINTS` 包裝的 `_read_file_sync`、`_search_files_sync`。範圍外的路徑只剩咽喉層會擋。照程式碼推（還沒實測）：搜尋時 `os.walk` 吞掉 PermissionError，回的是「未找到匹配内容」；讀檔時回的是一般的「读取文件失败」。兩種都不會說「不在可讀範圍」。`inspect_project` 跑的 git 命令（`rev-parse`、`status --short`、`log -n 3`）不在 `read_guard._GIT_ARGV` 裡，唯讀模式下 git 那段會整段空白。
 
 ### 熱重啟會重新讀 `.env`（2026-12-08）
 

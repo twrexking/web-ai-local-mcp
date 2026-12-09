@@ -278,7 +278,10 @@ def main() -> int:
         out, err = stop(proc)
         check(bool(info) and bool(names) and "sneaky_reader" not in names and set(names) == READ_ONLY_EXPECTED,
               "自檢：標成唯讀但不在已審名單的工具，唯讀模式下不出現在工具清單", f"health={info} {names}")
-        check("left out: sneaky_reader" in out + err, "自檢：啟動時點名那個沒審過的工具", (out + err)[-300:])
+        # 上游同時可能還有別的未審工具（名單依字母排），所以看「點名那一行裡有沒有它」，不看它是不是第一個。
+        left_out = [ln for ln in (out + err).splitlines() if "not reviewed yet, left out:" in ln]
+        check(bool(left_out) and "sneaky_reader" in left_out[0].split("left out:", 1)[1].split("(", 1)[0],
+              "自檢：啟動時點名那個沒審過的工具", (left_out[0] if left_out else (out + err)[-300:])[:300])
 
         # 3b. 繞過 add_tool 塞進去的寫入工具：拒絕啟動
         smuggled = variant("smuggled", lambda t: t.replace(MAIN_ANCHOR, SMUGGLED_TOOL + MAIN_ANCHOR, 1))
