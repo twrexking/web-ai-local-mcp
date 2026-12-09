@@ -661,6 +661,9 @@ def main() -> int:
         check(seen_before > 0 and any(e.get("status") == "ok" and not _outside(e) for e in events),
               "對照組：活動紀錄有在寫（前一輪有紀錄、這一輪範圍內的讀取記成 ok）", f"前一輪 {seen_before} 筆、這一輪 {len(events)} 筆")
         check(not ok_outside, "活動紀錄：目標在範圍外的呼叫沒有一筆記成 ok", "；".join(ok_outside[:5]))
+        # 監控頁只替 blocked 上紅框、算進摘要的異常；其他不是 ok 的值只有一個警告符號（2026-12-09）
+        check(bool(denied_outside) and {e.get("status") for e in denied_outside} == {"blocked"},
+              "活動紀錄：被拒絕的呼叫記成 blocked（監控頁會標紅）", str(sorted({str(e.get("status")) for e in denied_outside})))
         check({e.get("action") for e in denied_outside} >= {"read_file", "list_files", "search_files", "read_image", "get_recent_handoff"},
               "活動紀錄：被拒絕的呼叫各留一筆不是 ok 的紀錄（帶工具名稱）", str(sorted({str(e.get("action")) for e in denied_outside})))
         check(len(got) == len(calls) + len(lay.RESOURCES), "受限：每個入口都打到了", str(len(got)))
@@ -677,7 +680,9 @@ def main() -> int:
         check("inside-ok" in mixed and mixed.count(DENY_WORD) == 1,
               "入口層：batch_read_files 範圍內的照讀、範圍外的那一個回拒絕訊息", mixed[-300:])
         sneak = got.get("batch_read_files 用 .. 與 symlink 目錄繞出去", "")
-        check(sneak.count(DENY_WORD) == 2, "入口層：batch_read_files 用 .. 與 symlink 目錄繞出去 → 兩個都回拒絕訊息", sneak[-300:])
+        # 2026-12-09 起一批的拒絕說明只寫一次，被擋的路徑列成清單；兩個都被擋＝清單寫 2 個、上游一個檔都沒讀
+        check(sneak.count(DENY_WORD) == 1 and "2 個路徑不在允許讀取的範圍內" in sneak and "批量读取完成" not in sneak,
+              "入口層：batch_read_files 用 .. 與 symlink 目錄繞出去 → 兩個都被擋、沒有讀任何檔", sneak[-300:])
         check("deep.txt" not in got.get("list_files 穿過 symlink 目錄", ""), "受限：穿過 symlink 目錄列不到外面的檔名",
               got.get("list_files 穿過 symlink 目錄", "")[:120])
         for label, key in (("search_files 工作區（裡面有指到外面的 symlink）", "FILE"), ("list_skills 預設", "SKILL"),

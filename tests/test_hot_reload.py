@@ -146,6 +146,8 @@ def journey(root: Path) -> None:
     b.start(LOCAL_MCP_WORKSPACE=ws, MCP_READ_ROOTS=str(a))
     info = b.health()
     check(info.get("mode") == "read-only" and info.get("read_roots") == 2, "前提：唯讀、兩個根的服務起得來", str(info))
+    check(info.get("unreviewed_tools") == 0 and info.get("ignored_roots") == 0,
+          "對照：沒有未審的新工具、沒有被忽略的根時，/health 那兩個數目是 0", str(info))
     check("CANARY-A" in b.reads(a / "a.txt") and DENY in b.reads(bb / "b.txt"),
           "前提：列為根的讀得到、沒列的被拒", b.reads(bb / "b.txt")[:80])
 
@@ -323,6 +325,40 @@ def restart_function_renamed(root: Path) -> None:
     status, body, swapped = b.restart(force=True)
     check(status == 400 and not swapped and "start.sh" in str(body.get("message", "")) and b.health().get("read_roots") == 1,
           "函式改名：按重啟回 400、請重跑 start.sh，服務沒動、設定沒被偷換", f"{status} {body} {b.health()}")
+    b.stop()
+
+
+def fork_modules_checked_and_health_counts(root: Path) -> None:
+    """上游重啟前的語法檢查只列它自己的模組。fork 的兩支改壞了也要擋下來：不擋的話新行程一匯入就死，隧道還指著它。
+    同一個服務順便驗 /health 的兩個數目（start.sh 啟動畫面靠它提醒）。"""
+    b = Bridge(root, "code-extra")
+    sp = b.code / "server.py"
+    text = sp.read_text(encoding="utf-8")
+    hook_b = "fork_layer.install(globals())"
+    check(text.count(hook_b) == 1 and "READ_ONLY_ANNOTATIONS" in text, "新工具：副本裡找得到接點與唯讀標註（前提）")
+    sp.write_text(text.replace(hook_b, "@mcp.tool(annotations=READ_ONLY_ANNOTATIONS)\nasync def brand_new_reader() -> str:\n"
+                               '    """A tool upstream added later."""\n    return "x"\n\n\n' + hook_b), encoding="utf-8")
+    b.start(LOCAL_MCP_WORKSPACE=str(b.ws), MCP_READ_ROOTS=f"relative/dir:{b.out_a}:another/relative")
+    info = b.health()
+    check(info.get("mode") == "read-only" and info.get("read_roots") == 2, "新工具：服務起得來（前提）", str(info) + b.log()[-300:])
+    check(info.get("unreviewed_tools") == 1 and "brand_new_reader" in b.log(),
+          "/health：還沒審過的唯讀新工具有 1 個（名字只印在服務紀錄）", str(info))
+    check(info.get("ignored_roots") == 2, "/health：被忽略的相對路徑有 2 項", str(info))
+    check("brand_new_reader" not in json.dumps(info) and "relative" not in json.dumps(info), "/health：只回數目，不回工具名與路徑", str(info))
+
+    for name in ("read_guard.py", "fork_layer.py"):
+        target = b.code / name
+        good = target.read_bytes()
+        target.write_bytes(good + b"\n\ndef broken(:\n    pass\n")
+        status, body, swapped = b.restart(force=True)
+        msg = str(body.get("message", ""))
+        check(status == 400 and body.get("error") == "syntax_error" and name in msg and "行" in msg and not swapped
+              and b.proc.poll() is None and b.health().get("read_roots") == 2,
+              f"語法檢查：{name} 改壞了，按重啟回 400 並點名檔案與行號，服務沒動", f"{status} {body} swapped={swapped}")
+        target.write_bytes(good)
+    status, body, swapped = b.restart(force=True)
+    check(status == 200 and swapped and b.health().get("read_roots") == 2, "語法檢查：改回來之後重啟得了（擋的是壞掉的檔，不是之後都不能重啟）",
+          f"{status} {body} swapped={swapped}")
     b.stop()
 
 
@@ -757,6 +793,7 @@ def main() -> int:
         if only != "unit":
             journey(root)
             restart_function_renamed(root)
+            fork_modules_checked_and_health_counts(root)
     finally:
         for p in base._procs:
             if p.poll() is None:

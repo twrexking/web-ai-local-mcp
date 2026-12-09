@@ -53,6 +53,24 @@ def write_lines(path: Path, n_bytes: int) -> Path:
     return path
 
 
+def write_numbered(path: Path, lines: int) -> Path:
+    """每行都認得出是第幾行、而且等長的檔：L0001-xxxx…（共 60 個字元）。用來驗「接著讀」有沒有漏行。"""
+    path.write_text("".join(f"L{i:04d}-" + "x" * 54 + "\n" for i in range(1, lines + 1)), encoding="utf-8")
+    return path
+
+
+def shown_lines(block: str) -> tuple[list[int], int]:
+    """一段回覆裡 (完整顯示的行號, 最後一個帶行號的行的行號)。完整＝內容跟 write_numbered 寫的一模一樣。"""
+    import re
+    full, last = [], 0
+    for m in re.finditer(r"(?m)^ *(\d+) \| (.*)$", block):
+        number = int(m.group(1))
+        last = number
+        if m.group(2) == f"L{number:04d}-" + "x" * 54:
+            full.append(number)
+    return full, last
+
+
 def run(code: Path, ws: Path, read_only: str, spec: dict) -> dict:
     env = {k: v for k, v in os.environ.items() if not k.startswith("MCP_") and k != "LOCAL_MCP_WORKSPACE"}
     env.update(LOCAL_MCP_WORKSPACE=str(ws), MCP_READ_ONLY=read_only, PYTHONDONTWRITEBYTECODE="1", HOME=str(ws.parent / "home"))
@@ -119,6 +137,49 @@ def main() -> int:
         # ── 5. 沒有任何有效路徑：照上游自己的錯誤訊息回 ──
         got = run(code, ws, "0", {"files": ["", {"path": "  "}]})
         check("错误" in got["text"] and got["order"] == [], "沒有有效路徑：回上游自己的錯誤訊息", got["text"][:160])
+
+        # ── 6. 一批裡有好幾個被拒：第一行講幾個讀了幾個被擋，說明只寫一次、路徑列成清單 ──
+        secret2 = write_lines(outside / "secret2.txt", 3000)
+        mixed = [name(secret), name(small[0]), name(secret2), name(small[1])]
+        got = run(code, ws, "", {"files": mixed})
+        text = got["text"]
+        check(text.splitlines()[0].startswith("[本批 4 個：讀取 2 個、攔截 2 個"), "部分被拒：第一行寫明讀了幾個、擋了幾個", text[:120])
+        check(text.count("安全攔截") == 1 and text.count("請不要換別的路徑") == 1, "部分被拒：說明只寫一次，不是每個檔貼一遍",
+              f"安全攔截 {text.count('安全攔截')} 次")
+        check(f"- {name(secret)}\n" in text and f"- {name(secret2)}\n" in text and "2 個路徑不在允許讀取的範圍內" in text,
+              "部分被拒：兩個被擋的路徑都列出來", text[-400:])
+        check("重启服务" in text, "部分被拒：提醒使用者剛改過設定要在監控頁重啟", text[-200:])
+        check(sorted(got["order"]) == sorted([name(small[0]), name(small[1])]), "部分被拒：沒被擋的照樣讀到", str(got["order"]))
+        ok_only = run(code, ws, "", {"files": [name(small[0]), name(small[1])]})
+        check(not ok_only["text"].startswith("[本批") and "安全攔截" not in ok_only["text"],
+              "對照：沒有被擋的時候不多那一行、也沒有拒絕說明", ok_only["text"][:80])
+        allno = run(code, ws, "", {"files": [name(secret), name(secret2)]})
+        check("批量读取完成" not in allno["text"] and allno["text"].count("安全攔截") == 1 and allno["order"] == []
+              and f"- {name(secret2)}" in allno["text"],
+              "全部被拒：不回上游那句「批量读取完成」，只回一次說明與清單", allno["text"][:200])
+
+        # ── 7. 上游照位元組切掉的那一段：補上從哪一行接著讀，照做不會漏行 ──
+        numbered = write_numbered(ws / "numbered.txt", 800)
+        half_cut = 0
+        for budget in (4096, 4127):          # 兩個預算差 31，不是一行長度的倍數：最多一個剛好切在行尾
+            raw = run(code, ws, "0", {"files": [name(numbered)], "budget": budget, "raw": True})
+            check("单文件预算截断" in raw["text"] and "start_line=" not in raw["text"],
+                  f"對照組（預算 {budget}）：上游原版切掉之後沒有留下從哪一行接著讀", raw["text"][-160:])
+            got = run(code, ws, "0", {"files": [name(numbered)], "budget": budget})
+            import re as _re
+            hint = _re.search(r"start_line=(\d+)", got["text"])
+            full, last = shown_lines(got["text"])
+            resume = int(hint.group(1)) if hint else -1
+            check(bool(hint) and full == list(range(1, len(full) + 1)) and len(full) >= 20,
+                  f"預算 {budget}：被切的那段有提示，前面顯示的行是連續的（前提）", f"hint={hint} full={full[:3]}…{full[-3:] if full else ''}")
+            check(resume == last and resume <= len(full) + 1,
+                  f"預算 {budget}：提示的行號就是最後顯示的那一行，照它接著讀不會漏", f"提示 {resume}、最後帶行號 {last}、完整顯示到 {len(full)}")
+            nxt = run(code, ws, "0", {"files": [{"path": name(numbered), "start_line": resume, "end_line": resume + 2}]})
+            check(f"L{resume:04d}-" + "x" * 54 in nxt["text"], f"預算 {budget}：照提示接著讀，第一行是完整的第 {resume} 行", nxt["text"][:200])
+            half_cut += 1 if last == len(full) + 1 else 0
+        check(half_cut >= 1, "樣本分得出差別：至少一個預算把最後一行切成一半（否則「接下一行」與「重讀這一行」沒有差）", f"{half_cut} 個")
+        uncut = run(code, ws, "0", {"files": [name(small[0])]})
+        check("這個檔沒讀完" not in uncut["text"], "對照：沒被切的不加提示", uncut["text"][-120:])
     finally:
         shutil.rmtree(base, ignore_errors=True)
     passed = sum(_results)

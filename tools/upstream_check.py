@@ -52,11 +52,20 @@ WATCHED = (
     ("server.py", "_find_project_root_for_rules"),
     ("server.py", "_build_rule_reminder_if_needed"),
     ("server.py", "health_check"),
+    ("server.py", "activity_restart_server"),    # /activity/restart：fork 在它前面先做本機檢查、預覽與語法檢查
+    ("server.py", "_perform_hot_restart"),       # fork 包住它，在 exec 前換上新的環境變數
     ("activity_monitor.py", "is_local_only_request"),
     ("activity_monitor.py", "record_activity"),
     ("skills_scanner.py", "discover_all"),
     ("skills_scanner.py", "discover_global_rule_files"),
     ("skills_scanner.py", "find_project_rule_files"),
+)
+# fork_layer.py 直接讀的上游模組層級名稱（不是函式）：(檔名, 名稱)。沒了的話對應的功能會退回或拒絕啟動。
+WATCHED_NAMES = (
+    ("server.py", "_START_SCRIPT"),              # 熱重啟要 exec 的那支；沒有它熱重啟接不上（回「請重跑 start.sh」）
+    ("server.py", "_MAX_BATCH_READ_FILES"),      # batch_read_files 一次幾個
+    ("server.py", "_RESTART_LOCK"),              # 重啟沒成功時要把「正在重啟」的旗標放掉
+    ("server.py", "_RESTART_PENDING"),
 )
 SPAWN_WORDS = ("subprocess.", "create_subprocess", "os.exec", "os.system", "os.posix_spawn", "os.spawn", "Popen(")
 
@@ -278,6 +287,17 @@ def main() -> int:
             vanished.append(f"{filename}:{func}")
         elif before != after:
             changed.append(f"{filename}:{func}")
+    for filename, name in WATCHED_NAMES:
+        for ref in (base, args.ref):
+            if (ref, filename) not in sources:
+                text = show(ref, filename)
+                sources[(ref, filename)] = (text, parse(text))
+        before = assigned_source(*sources[(base, filename)], name)
+        after = assigned_source(*sources[(args.ref, filename)], name)
+        if after is None:
+            vanished.append(f"{filename}:{name}")
+        elif before != after:
+            changed.append(f"{filename}:{name}")
     print(f"    上游改過：{'、'.join(changed) or '沒有'}")
     if vanished:
         print(f"    ⚠ 上游已經沒有（改名或刪掉；唯讀模式會拒絕啟動並點名）：{'、'.join(vanished)}")

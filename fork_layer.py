@@ -19,7 +19,7 @@ upstream wrote them. What the two hooks do:
        - prints the access mode and allowlist, runs the self-check and installs read_guard before serving.
 
   B. `install()` wraps the functions that take a path from the model, so a path outside the allowlist is
-     refused before upstream's code runs (and recorded as denied, not ok), and filters rule-file listings
+     refused before upstream's code runs (and recorded as blocked, not ok), and filters rule-file listings
      down to what may be read.
 
 Fail closed: if a function named below is missing from server.py or lost the parameter we check, or if
@@ -413,6 +413,25 @@ def plan_reload() -> ReloadPlan:
     return ReloadPlan(new_env, bool(changed_keys) or moved, blockers, summary, digest)
 
 
+# Upstream's syntax check before a hot restart (server.py, activity_restart_server) lists its own modules. A typo in
+# one of ours would pass it, and the re-executed process would die at import with the tunnel still pointing at it.
+FORK_MODULES = ("fork_layer.py", "read_guard.py")
+
+
+def fork_syntax_problem() -> str | None:
+    """Which of our own modules would not import after a restart, or None. Compiles in memory; writes nothing."""
+    for name in FORK_MODULES:
+        path = BASE_DIR / name
+        try:
+            compile(path.read_bytes(), str(path), "exec", dont_inherit=True)
+        except (SyntaxError, ValueError) as exc:
+            line = getattr(exc, "lineno", None)
+            return name + (f" 第 {line} 行" if line else "") + f"：{getattr(exc, 'msg', None) or exc}"
+        except OSError as exc:
+            return f"{name} 讀不到（{type(exc).__name__}）"
+    return None
+
+
 def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
     """Wrap upstream's /activity/restart handler."""
 
@@ -433,6 +452,12 @@ def _restart_route(upstream: Callable[..., Any]) -> Callable[..., Any]:
         except Exception:
             payload = None
         force = isinstance(payload, dict) and payload.get("force") is True
+        broken = fork_syntax_problem()
+        if broken:
+            return JSONResponse(
+                {"ok": False, "error": "syntax_error", "message": f"重啟前語法檢查沒過，目前的服務照常運作：{broken}"},
+                status_code=400,
+            )
         plan = plan_reload()
         if plan.blockers:
             return JSONResponse(
@@ -484,6 +509,11 @@ def read_only_instructions() -> str:
     )
 
 
+_DENIED_WHY = "允許的範圍由使用者在本機設定（LOCAL_MCP_WORKSPACE 與 MCP_READ_ROOTS）。"
+# The usual reason a whole first batch is refused: .env was edited and the running service was not restarted yet.
+_DENIED_RELOAD = "（使用者若剛改過這份設定，要在本機監控頁按「重启服务」才會生效。）"
+
+
 def read_visible(target: object) -> bool:
     """Whether a path may even be mentioned to the caller (rule-file indexes and reminders list paths)."""
     return not READ_GUARD_ACTIVE or is_within_read_roots(target)
@@ -492,19 +522,22 @@ def read_visible(target: object) -> bool:
 def read_denied(target: object, action: str = "read") -> str | None:
     """Entry-point check for a path the model supplies. Returns a refusal message, or None when allowed.
 
-    A refusal is written to the activity log with a non-ok status, so the local /activity page does not show
-    a refused read as a successful one (seen on 2026-12-07: an outside read_file was listed as ok, "全文")."""
+    A refusal is written to the activity log as "blocked", so the local /activity page does not show a refused
+    read as a successful one (seen on 2026-12-07: an outside read_file was listed as ok, "全文"). "blocked" is
+    the status upstream's page draws in red and counts in its live summary; any other non-ok value gets a plain
+    warning sign (2026-12-09)."""
     if not READ_GUARD_ACTIVE or is_within_read_roots(target):
         return None
     try:
-        record_activity(action, str(target), "已拒絕：不在允許讀取的範圍內", category="read", status="denied",
+        record_activity(action, str(target), "已拒絕：不在允許讀取的範圍內", category="read", status="blocked",
                         print_to_terminal=False)
     except Exception:
         pass
     return (
         f"安全攔截：這個路徑不在允許讀取的範圍內：{target}。"
-        "允許的範圍由使用者在本機設定（LOCAL_MCP_WORKSPACE 與 MCP_READ_ROOTS）。"
-        "請不要換別的路徑或別的工具重試，直接告訴使用者你需要讀哪個路徑、為什麼。"
+        + _DENIED_WHY
+        + "請不要換別的路徑或別的工具重試，直接告訴使用者你需要讀哪個路徑、為什麼。"
+        + _DENIED_RELOAD
     )
 
 
@@ -604,6 +637,9 @@ def guarded(base: type) -> type:
                     body["read_roots"] = (
                         len(READ_ROOTS) if READ_GUARD_ACTIVE and READ_ROOTS is not None else "unrestricted"
                     )
+                    # Two more counts for start.sh's banner: both are only printed to mcp-server.log otherwise.
+                    body["unreviewed_tools"] = len(unreviewed_tools()) if READ_ONLY else 0
+                    body["ignored_roots"] = len(READ_ROOTS_IGNORED)
                     return JSONResponse(body, status_code=getattr(response, "status_code", 200))
 
                 register(health)
@@ -825,17 +861,58 @@ def _batch_size_key(ns: dict[str, Any], item: Any) -> int:
     return size
 
 
+_BLOCK_HEAD = re.compile(r"(?m)^=== \[\d+/\d+\] .* ===$")   # upstream's per-file header inside a batch reply
+_BUDGET_CUT = "... (单文件预算截断)"                        # upstream's marker after it cuts a block at a byte count
+_NUMBERED = re.compile(r"(?m)^ *(\d+) \| ")               # a content line: upstream prefixes the line number
+
+
+def _with_resume_hints(result: str) -> str:
+    """Upstream cuts an over-budget block at a byte count, and that also cuts off the "continue at start_line=N"
+    line _read_file_body had put at its end. Put one back, worked out from the last line number still shown. That
+    line may itself be cut in half, so the hint names it and not the one after it."""
+    heads = list(_BLOCK_HEAD.finditer(result))
+    if not heads or _BUDGET_CUT not in result:
+        return result
+    pieces = [result[: heads[0].start()]]
+    for index, head in enumerate(heads):
+        end = heads[index + 1].start() if index + 1 < len(heads) else len(result)
+        block = result[head.start(): end]
+        stripped = block.rstrip("\n")
+        if stripped.endswith(_BUDGET_CUT):
+            numbers = _NUMBERED.findall(stripped)
+            if numbers:
+                hint = (f"[這個檔沒讀完：用 read_file 從 start_line={numbers[-1]} 接著讀"
+                        f"（第 {numbers[-1]} 行可能只顯示了一半）]")
+            else:
+                hint = "[這個檔沒讀完，連第一行都沒顯示：用 read_file 單獨讀它]"
+            block = f"{stripped}\n{hint}{block[len(stripped):]}"
+        pieces.append(block)
+    return "".join(pieces)
+
+
+def _denied_note(paths: list[str]) -> str:
+    """One explanation for all the refused entries of a batch (it used to be repeated in full for each)."""
+    listed = "\n".join(f"- {path}" for path in paths)
+    return (
+        f"=== 沒有讀：{len(paths)} 個路徑不在允許讀取的範圍內 ===\n{listed}\n"
+        "安全攔截：以上路徑不在允許讀取的範圍內。" + _DENIED_WHY
+        + "請不要換別的路徑或別的工具重試，直接告訴使用者你需要讀哪些路徑、為什麼。" + _DENIED_RELOAD
+    )
+
+
 def _wrap_batch_read(ns: dict[str, Any]) -> None:
     """batch_read_files, before upstream sees the list:
     1. keep the entries upstream would read (the first _MAX_BATCH_READ_FILES with a path) and nothing else, so
        refusing one below never lets a later entry in;
-    2. refuse the ones outside the allowlist (read-only mode). Upstream logs one activity row per batch, with the
+    2. refuse the ones outside the allowlist (read-only mode) and say so in the first line and once at the end
+       (_denied_note). Upstream logs one activity row per batch, with the
        first file as its target and always as ok, so a batch whose first file is outside would show on /activity
        as an ok read of an outside path. The per-file check on _read_file_body (ENTRY_POINTS) stays as a second
        layer;
     3. sort the rest smallest first. Upstream gives each file "remaining budget / files left" in list order, so a
        big file early is cut while small files after it leave budget unused (2026-12-09: the same 41.8 KB set
-       read with no cuts smallest-first, and with the 18 KB file cut largest-first). This applies in both modes.
+       read with no cuts smallest-first, and with the 18 KB file cut largest-first). This applies in both modes;
+    4. where upstream still cut a block at its byte budget, say which line to continue from (_with_resume_hints).
     """
     name = "_batch_read_files_sync"
     original = ns.get(name)
@@ -865,21 +942,25 @@ def _wrap_batch_read(ns: dict[str, Any]) -> None:
             return original(*args, **kwargs)   # upstream's own "no valid path" reply
         head, skipped = named[:limit], len(named) - limit
         kept: list[Any] = []
-        notes: list[str] = []
+        refused: list[str] = []
         for item in head:
             if READ_GUARD_ACTIVE:
-                denied = read_denied(ns["_resolve_path"](_batch_item_path(item)), "batch_read_files")
-                if denied:
-                    notes.append(f"=== {_batch_item_path(item)} ===\n{denied}")
+                # still one activity row per refused file; only the text sent back is said once
+                if read_denied(ns["_resolve_path"](_batch_item_path(item)), "batch_read_files"):
+                    refused.append(_batch_item_path(item))
                     continue
             kept.append(item)
+        notes: list[str] = [_denied_note(refused)] if refused else []
         if skipped > 0:
             notes.append(f"[提示：一次最多 {limit} 個，只讀了清單上的前 {limit} 個，其餘 {skipped} 個沒讀，請再呼叫一次。]")
         if not kept:
             return "\n\n".join(notes)
         kept.sort(key=lambda item: _batch_size_key(ns, item))   # stable: equal sizes keep the caller's order
         bound.arguments["files"] = kept
-        result = original(*bound.args, **bound.kwargs)
+        result = _with_resume_hints(original(*bound.args, **bound.kwargs))
+        if refused:
+            # upstream's first line counts only what it was given ("共 1 个文件"), which reads as "all done"
+            result = f"[本批 {len(head)} 個：讀取 {len(kept)} 個、攔截 {len(refused)} 個（清單在最後）]\n{result}"
         return f"{result}\n\n" + "\n\n".join(notes) if notes else result
 
     ns[name] = checked

@@ -214,6 +214,22 @@ echo "✅ 本地 MCP 服务已就绪"
 HEALTH_JSON="$(curl --noproxy '*' -fsS "http://127.0.0.1:${PORT}/health" 2>/dev/null || true)"
 ACCESS_MODE="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("mode",""))' 2>/dev/null || true)"
 READ_ROOTS_N="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys; print(json.load(sys.stdin).get("read_roots",""))' 2>/dev/null || true)"
+# [fork-fn-begin] 下面兩個函式由 tests/test_fork_static.py 抽出來單獨測，改的時候連這兩行標記一起留著
+# /health 的某個數目欄位；讀不到、不是非負整數都當 0（只用來決定要不要多印一行提醒）
+fork_health_count() {
+  local n
+  n="$(printf '%s' "$1" | "$PYTHON_BIN" -c 'import json,sys
+v = json.load(sys.stdin).get(sys.argv[1], 0)
+print(v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0)' "$2" 2>/dev/null || true)"
+  case "$n" in ''|*[!0-9]*) echo 0 ;; *) echo "$n" ;; esac
+}
+# cloudflared 的 log 裡有沒有被限流的跡象（2026-12-07 掛著公司 VPN 建隧道回 429；原文沒留，判準從寬）
+fork_tunnel_rate_limited() {
+  [ -f "$1" ] && grep -qiE '(^|[^0-9.:])429([^0-9]|$)|too many requests' "$1" 2>/dev/null
+}
+# [fork-fn-end]
+UNREVIEWED_N="$(fork_health_count "$HEALTH_JSON" unreviewed_tools)"
+IGNORED_ROOTS_N="$(fork_health_count "$HEALTH_JSON" ignored_roots)"
 # [fork] 這個 fork 的服務一定會回存取模式。讀不到＝跑起來的不是 fork 的版本（fork_layer 的兩個接點在合併時掉了），
 # 那就是沒有唯讀保護的上游版，不把它開到外面。
 if [ -z "${ACCESS_MODE}" ]; then
@@ -245,6 +261,9 @@ done
 
 if [ -z "$TUNNEL_BASE" ]; then
   echo "❌ 未能获取到 Cloudflare 隧道网址，请检查网络或代理后重试。日志如下："
+  if fork_tunnel_rate_limited "$CF_LOG"; then
+    echo "⚠️  [fork] log 裡有被限流的跡象（429）。掛著公司 VPN 的話：先斷 VPN、等隧道建好再連回去；不要馬上連續重試。"
+  fi
   tail -n 20 "$CF_LOG" 2>/dev/null || true
   read -r -p "按回车键关闭此窗口..."
   exit 1
@@ -261,6 +280,12 @@ echo "  $FULL_MCP_URL"
 echo ""
 echo "🔒 存取模式：${ACCESS_MODE:-unknown}（read-only＝沒有寫檔、跑命令、寫記憶的工具；要開放請在 .env 設 MCP_READ_ONLY=0 後重啟）"
 echo "📂 可讀範圍：${READ_ROOTS_N:-unknown} 個根（工作區加上 .env 的 MCP_READ_ROOTS；清單印在 mcp-server.log 開頭）"
+if [ "$UNREVIEWED_N" != "0" ]; then
+  echo "⚠️  上游有 ${UNREVIEWED_N} 個標成唯讀的新工具還沒審過，唯讀模式沒有開放（名單：grep 'NEW tool' mcp-server.log）"
+fi
+if [ "$IGNORED_ROOTS_N" != "0" ]; then
+  echo "⚠️  MCP_READ_ROOTS 有 ${IGNORED_ROOTS_N} 項不是絕對路徑，被忽略了（哪幾項：grep 'entry ignored' mcp-server.log）"
+fi
 echo ""
 echo "📋 （macOS 已自动复制到剪贴板，建议等待 5～10 秒 DNS 生效后再粘贴连接）"
 echo ""
