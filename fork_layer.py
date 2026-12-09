@@ -793,11 +793,50 @@ def _wrap_entry(ns: dict[str, Any], name: str, action: str, param: str, as_image
     ns[name] = checked
 
 
+def _batch_item_path(item: Any) -> str:
+    """The path one batch_read_files entry names, the way upstream reads it ("" = upstream skips the entry)."""
+    raw = item if isinstance(item, str) else (item.get("path") if isinstance(item, dict) else None)
+    return str(raw or "").strip()
+
+
+# Bytes per line used to estimate an entry that asks for a line range (start_line + end_line). A guess, not a
+# measurement: it only decides where the entry goes in the batch, and guessing high puts it later, where it
+# gets more budget, never less.
+_RANGE_LINE_BYTES = 200
+
+
+def _batch_size_key(ns: dict[str, Any], item: Any) -> int:
+    """Roughly how many bytes this entry will return: the file size, or for a line range an estimate capped at
+    the file size. A file that cannot be stat'ed sorts first (upstream's reply for it is a short error)."""
+    try:
+        size = os.stat(ns["_resolve_path"](_batch_item_path(item))).st_size
+    except (OSError, TypeError, ValueError):
+        return 0
+    if isinstance(item, dict):
+        start, end = item.get("start_line"), item.get("end_line")
+        if not isinstance(end, bool) and not isinstance(start, bool):
+            try:
+                first = int(start) if start is not None else 1
+                last = int(end) if end is not None else None
+            except (TypeError, ValueError):
+                return size
+            if last is not None and first >= 1 and last >= first:
+                return min(size, (last - first + 1) * _RANGE_LINE_BYTES)
+    return size
+
+
 def _wrap_batch_read(ns: dict[str, Any]) -> None:
-    """batch_read_files: refuse the files outside the allowlist before upstream sees them. Upstream logs one
-    activity row per batch, with the first file as its target and always as ok, so a batch whose first file is
-    outside would show on /activity as an ok read of an outside path. The per-file check on _read_file_body
-    (ENTRY_POINTS) stays as a second layer."""
+    """batch_read_files, before upstream sees the list:
+    1. keep the entries upstream would read (the first _MAX_BATCH_READ_FILES with a path) and nothing else, so
+       refusing one below never lets a later entry in;
+    2. refuse the ones outside the allowlist (read-only mode). Upstream logs one activity row per batch, with the
+       first file as its target and always as ok, so a batch whose first file is outside would show on /activity
+       as an ok read of an outside path. The per-file check on _read_file_body (ENTRY_POINTS) stays as a second
+       layer;
+    3. sort the rest smallest first. Upstream gives each file "remaining budget / files left" in list order, so a
+       big file early is cut while small files after it leave budget unused (2026-12-09: the same 41.8 KB set
+       read with no cuts smallest-first, and with the 18 KB file cut largest-first). This applies in both modes.
+    """
     name = "_batch_read_files_sync"
     original = ns.get(name)
     if not callable(original):
@@ -807,11 +846,11 @@ def _wrap_batch_read(ns: dict[str, Any]) -> None:
     if "files" not in signature.parameters:
         INSTALL_PROBLEMS.append(f"{name}() has no parameter files (entry check for batch_read_files)")
         return
+    if not isinstance(ns.get("_MAX_BATCH_READ_FILES"), int):
+        INSTALL_PROBLEMS.append("server.py no longer defines _MAX_BATCH_READ_FILES (batch_read_files limit)")
 
     @functools.wraps(original)
     def checked(*args: Any, **kwargs: Any) -> Any:
-        if not READ_GUARD_ACTIVE:
-            return original(*args, **kwargs)
         try:
             bound = signature.bind(*args, **kwargs)
         except TypeError:
@@ -819,24 +858,29 @@ def _wrap_batch_read(ns: dict[str, Any]) -> None:
         files = bound.arguments.get("files")
         if not isinstance(files, list):
             return original(*args, **kwargs)
+        limit = ns.get("_MAX_BATCH_READ_FILES")
+        limit = limit if isinstance(limit, int) and limit > 0 else 6
+        named = [item for item in files if _batch_item_path(item)]
+        if not named:
+            return original(*args, **kwargs)   # upstream's own "no valid path" reply
+        head, skipped = named[:limit], len(named) - limit
         kept: list[Any] = []
-        refused: list[str] = []
-        for item in files:
-            raw = item if isinstance(item, str) else (item.get("path") if isinstance(item, dict) else None)
-            raw = str(raw or "").strip()
-            if raw:
-                denied = read_denied(ns["_resolve_path"](raw), "batch_read_files")
+        notes: list[str] = []
+        for item in head:
+            if READ_GUARD_ACTIVE:
+                denied = read_denied(ns["_resolve_path"](_batch_item_path(item)), "batch_read_files")
                 if denied:
-                    refused.append(f"=== {raw} ===\n{denied}")
+                    notes.append(f"=== {_batch_item_path(item)} ===\n{denied}")
                     continue
             kept.append(item)
-        if not refused:
-            return original(*args, **kwargs)
-        note = "\n\n".join(refused)
-        if not any(isinstance(i, (str, dict)) and (i if isinstance(i, str) else str(i.get("path") or "")).strip() for i in kept):
-            return note
+        if skipped > 0:
+            notes.append(f"[提示：一次最多 {limit} 個，只讀了清單上的前 {limit} 個，其餘 {skipped} 個沒讀，請再呼叫一次。]")
+        if not kept:
+            return "\n\n".join(notes)
+        kept.sort(key=lambda item: _batch_size_key(ns, item))   # stable: equal sizes keep the caller's order
         bound.arguments["files"] = kept
-        return f"{original(*bound.args, **bound.kwargs)}\n\n{note}"
+        result = original(*bound.args, **bound.kwargs)
+        return f"{result}\n\n" + "\n\n".join(notes) if notes else result
 
     ns[name] = checked
 

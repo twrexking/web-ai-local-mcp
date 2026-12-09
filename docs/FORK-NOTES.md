@@ -63,6 +63,7 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
   - 新路由 `/activity/permission`、`/activity/confirm-mode`、`/activity/approval`、`/scripts/gemini-mcp-auto-resume.user.js` 都先過 `is_local_only_request`（POST 另要同源）。前三條改的是權限檔位、高危確認開關與待批准佇列，唯讀模式本來就沒有寫入工具，不會因此變寬，不進 `route_refusal()`。
   - 新工具的決定：開 `get_file_info`、`get_file_outline`、`batch_read_files`，排除 `run_local_subagents`、`batch_search_files`、`inspect_project`（理由在上面排除清單）。
   - `batch_read_files` 的入口檢查分兩層：`_wrap_batch_read()` 先把範圍外的檔挑出來各回一句拒絕、只把範圍內的交給上游（全在範圍外就不呼叫上游）；`_read_file_body` 也在 `ENTRY_POINTS` 裡，當第二層。要先挑的原因：上游整批只記一筆活動紀錄，目標是第一個檔、狀態固定 ok，第一個檔在範圍外時監控頁會出現一筆「範圍外、成功」（2026-12-09 測試抓到）。突變：只拿掉第一層，只有活動紀錄那格紅、拒絕訊息照樣出現；兩層都拿掉，三格紅。
+  - `batch_read_files` 的排序（2026-12-09，同一層 `_wrap_batch_read()`，兩種模式都做）：先取上游會讀的前 6 個（拒絕某一個不會把第 7 個補進來，超過的回一句「其餘 N 個沒讀」），再由小到大排才交給上游。上游的預算照「剩下的 ÷ 剩下的檔數」從前往後分，大檔排前面會被切、後面的小檔把預算剩下來。指定 `start_line`＋`end_line` 的項目用「行數 × 200 位元組」估（上限是檔案大小；200 是猜的，猜大只會排得比較後面、分到比較多）。被切時「从第 N 行继续」那行提示會被切掉的問題沒處理：排好之後只剩單一檔本身超過分到的預算才會發生，等活動紀錄看到再說。
 
 ### 熱重啟會重新讀 `.env`（2026-12-08）
 
@@ -233,6 +234,7 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 | `test_read_roots.py` | 允許清單：判準單元、咽喉層單元、金絲雀（起真的服務把每個入口打一遍，回傳出現範圍外的唯一字串就是漏了）、故意不照慣例寫的工具 |
 | `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下的 rollback、`LOCAL_MCP_VISION_CMD` 不被執行 |
 | `test_hot_reload.py` | 熱重啟重讀 `.env`：解析規則與工作區那一行跟 `start.sh` 實跑對帳、預覽的判準（不起服務）、咽喉層的放行條件、重啟函式失敗時還原、起真的服務一路改 `.env` 按重啟。`HOT_RELOAD_ONLY=unit`／`service` 只跑不起服務／起服務的部分 |
+| `test_batch_read.py` | `batch_read_files` 的 fork 包裝：由小到大排序後不被切（對照組用上游原版跑同一組會切）、兩種模式都排、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、行範圍照估的量排、同大小照原順序。突變六刀各自會紅 |
 
 都在暫存副本上起真的服務、用 MCP 用戶端連進去，不碰這裡的密鑰與設定。
 `SERVER_DIR=<另一棵原始碼>` 可以拿別的版本跑同一支。
