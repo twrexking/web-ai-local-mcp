@@ -1,11 +1,13 @@
 // ==UserScript==
 // @name         Gemini Web MCP 自动续接 (Web AI Local MCP Auto-Resume)
 // @namespace    https://github.com/729-chazi/web-ai-local-mcp
-// @version      1.0.0
-// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号，自动触发 @Web AI Local MCP 继续，解决子代理唤醒回合丢失本地 MCP 通道的问题。
+// @version      1.6.1
+// @description  监听 Gemini 网页端自动唤醒回合末尾的 [NEED_MCP_RESUME] 暗号自动续接，支持发送前自动附带 @Web AI Local MCP 蓝标、自动点击 MCP 工具调用权限确认（优先「始终允许」，回退「允许一次」/「允许」），并支持后台标签页交由本机无头 Chrome 守护自动续接。
 // @author       web-ai-local-mcp
 // @match        https://gemini.google.com/*
-// @grant        none
+// @grant        GM_xmlhttpRequest
+// @connect      127.0.0.1
+// @connect      localhost
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -16,26 +18,120 @@
     sentinel: '[NEED_MCP_RESUME]',
     appMentionName: 'Web AI Local MCP',
     resumeSuffix: '继续',
+    localBridgeOrigin: 'http://127.0.0.1:8765',
     pollIntervalMs: 1500,
     cooldownMs: 10000,
     maxConsecutive: 30,
     storageKey: 'web_ai_local_mcp_auto_resume_enabled',
+    autoMentionStorageKey: 'web_ai_local_mcp_auto_mention_enabled',
+    autoApproveStorageKey: 'web_ai_local_mcp_auto_approve_enabled',
+    autoApproveCooldownMs: 650,
+    autoApproveButtonRetryMs: 4000,
   };
 
   let enabled = localStorage.getItem(CONFIG.storageKey) !== 'false';
+  let autoMentionEnabled = localStorage.getItem(CONFIG.autoMentionStorageKey) !== 'false';
+  let autoApproveEnabled = localStorage.getItem(CONFIG.autoApproveStorageKey) !== 'false';
   let consecutiveCount = 0;
+  let autoApproveCount = 0;
   let lastTriggerAt = 0;
+  let lastAutoApproveAt = 0;
   let lastHandledFingerprint = '';
+  let lastPathname = location.pathname;
+  let awaitingPostSwitchSnapshot = false;
+  let pendingStableFingerprint = '';
+  let pendingStableTicks = 0;
   let isTriggering = false;
+  let isAutoMentionSending = false;
+  let wasGenerating = false;
+  let mutationTimer = null;
+  let approveMutationTimer = null;
+  let approveCooldownTimer = null;
+  let autoApproveFeedbackTimer = null;
+  let autoMentionInterceptorsInstalled = false;
+  const clickedApproveButtons = new WeakMap();
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+  function localBridgePost(path, payload, timeoutMs = 8000) {
+    return new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== 'function') {
+        resolve({ ok: false, reason: 'no_gm_xhr' });
+        return;
+      }
+      try {
+        GM_xmlhttpRequest({
+          method: 'POST',
+          url: `${CONFIG.localBridgeOrigin}${path}`,
+          headers: { 'Content-Type': 'application/json' },
+          data: JSON.stringify(payload),
+          timeout: timeoutMs,
+          onload: (resp) => {
+            try {
+              resolve(JSON.parse(resp.responseText || '{}'));
+            } catch {
+              resolve({ ok: false, reason: 'bad_json' });
+            }
+          },
+          onerror: () => resolve({ ok: false, reason: 'network_error' }),
+          ontimeout: () => resolve({ ok: false, reason: 'timeout' }),
+        });
+      } catch {
+        resolve({ ok: false, reason: 'gm_error' });
+      }
+    });
+  }
+
+  const EMAIL_IN_TEXT_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+  function detectCurrentGoogleEmail() {
+    const selectors = [
+      'a[href*="accounts.google.com/SignOutOptions"]',
+      'a[href*="accounts.google.com"][aria-label*="@"]',
+      'header a[aria-label*="Google"][aria-label*="@"]',
+      '#gb a[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] a[aria-label*="Google"][aria-label*="@"]',
+      'header button[aria-label*="Google"][aria-label*="@"]',
+      '#gb button[aria-label*="Google"][aria-label*="@"]',
+      '[role="banner"] button[aria-label*="Google"][aria-label*="@"]',
+    ];
+    for (const sel of selectors) {
+      const nodes = document.querySelectorAll(sel);
+      for (const n of nodes) {
+        if (n.closest && n.closest('main, [role="main"], chat-window, model-response, user-query')) {
+          continue;
+        }
+        const label = String(n.getAttribute('aria-label') || n.getAttribute('title') || '');
+        const m = label.match(EMAIL_IN_TEXT_RE);
+        if (m) return m[0].toLowerCase();
+      }
+    }
+    return '';
+  }
+
+  function reportCurrentSession(opts = {}) {
+    if (!/^\/(?:u\/\d+\/)?app\/[A-Za-z0-9_-]+/.test(location.pathname)) return;
+    localBridgePost(
+      '/activity/watcher/register',
+      {
+        url: location.href,
+        title: document.title || '',
+        account_email: detectCurrentGoogleEmail(),
+        reset_backoff: Boolean(opts && opts.resetBackoff),
+      },
+      3500
+    );
+  }
+
   function isVisible(el) {
-    if (!el || el.nodeType !== 1) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
     const style = getComputedStyle(el);
-    return style.display !== 'none' && style.visibility !== 'hidden' && parseFloat(style.opacity || '1') > 0;
+    if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) {
+      return false;
+    }
+    if (document.hidden) return true;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
   }
 
   function isGenerating() {
@@ -76,13 +172,16 @@
   function findComposer() {
     const selectors = [
       'rich-textarea div.ql-editor[contenteditable="true"]',
-      'div.ql-editor[contenteditable="true"]',
-      '[role="textbox"][contenteditable="true"]',
-      'textarea[aria-label]',
+      'input-container div.ql-editor[contenteditable="true"]',
+      'main div.ql-editor[contenteditable="true"]',
+      'main [role="textbox"][contenteditable="true"]',
+      'main textarea[aria-label]',
     ];
     for (const sel of selectors) {
       const el = document.querySelector(sel);
-      if (el && isVisible(el)) return el;
+      if (el && isVisible(el) && !el.closest('mat-dialog-container, [role="dialog"], nav, aside')) {
+        return el;
+      }
     }
     return null;
   }
@@ -133,9 +232,29 @@
       composer.dispatchEvent(new Event('input', { bubbles: true }));
       return;
     }
-    const ok = document.execCommand('insertText', false, text);
-    if (!ok) {
-      composer.textContent = (composer.textContent || '') + text;
+    const beforeText = getComposerText(composer);
+    let ok = false;
+    try {
+      ok = document.execCommand('insertText', false, text);
+    } catch (_) {
+      ok = false;
+    }
+    if (!ok || getComposerText(composer) === beforeText) {
+      const targetPara = composer.querySelector('p:last-of-type') || composer;
+      const sel = window.getSelection();
+      if (sel && sel.rangeCount > 0 && composer.contains(sel.anchorNode)) {
+        const range = sel.getRangeAt(0);
+        range.deleteContents();
+        const node = document.createTextNode(text);
+        range.insertNode(node);
+        range.setStartAfter(node);
+        range.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } else {
+        targetPara.appendChild(document.createTextNode(text));
+      }
+      composer.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: text }));
       composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
     }
   }
@@ -153,17 +272,56 @@
       range.selectNodeContents(composer);
       sel.removeAllRanges();
       sel.addRange(range);
-      document.execCommand('delete', false);
+      let deleted = false;
+      try {
+        deleted = document.execCommand('delete', false);
+      } catch (_) {
+        deleted = false;
+      }
+      if (!deleted && (composer.innerText || '').trim()) {
+        range.deleteContents();
+        composer.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      }
     }
-    if ((composer.innerText || '').trim()) {
-      composer.textContent = '';
-      composer.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  const BLOCKER_PROMPT_RE = /(?:请先登录|请提供|请告诉我|需要你手动|请手动|请确认后再|请先在设置面板)/;
+  const EXPLICIT_RESUME_PROMPT_RE =
+    /(?:请|麻烦|直接|回复|发送|输入|等待|切回|未挂载|没有挂载|无法调用)[^。！？!?]{0,40}(?:(?:继续|续接|重新挂载|唤醒)[^。！？!?]{0,24}@?Web AI Local MCP|@?Web AI Local MCP[^。！？!?]{0,24}(?:继续|续接|重新挂载|唤醒))/i;
+  const UNMOUNTED_MCP_RE =
+    /(?:未挂载|没有挂载|无法调用|需要重新挂载|自动唤醒回合)[^。！？!?]{0,30}(?:本地工具|本地\s*MCP|Web AI Local MCP)/i;
+
+  function hasStandaloneSentinel(text) {
+    if (!text) return false;
+    const lines = text
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    if (lines.length === 0) return false;
+    // 检查末尾 5 条非空行，兼容反引号/加粗/列表符包裹的 [NEED_MCP_RESUME] 与状态条遮挡
+    const tailLines = lines.slice(-5);
+    const stripDecor = (l) => l.replace(/^[\s>*_`~•\-]+|[\s*_`~。！!.]+$/g, '').trim();
+    if (tailLines.some((line) => stripDecor(line) === CONFIG.sentinel)) return true;
+    // 兼容未带严格暗号但明确提示「未挂载本地工具 / 回复继续 @Web AI Local MCP」的回复
+    const tailBlock = tailLines.join(' ').slice(-420);
+    if (BLOCKER_PROMPT_RE.test(tailBlock)) return false;
+    return EXPLICIT_RESUME_PROMPT_RE.test(tailBlock) || UNMOUNTED_MCP_RE.test(tailBlock);
+  }
+
+  function getComposerText(composer) {
+    if (!composer) return '';
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      return String(composer.value || '').trim();
     }
+    return String(composer.innerText || composer.textContent || '').trim();
   }
 
   async function triggerAutoResume() {
     const composer = findComposer();
-    if (!composer) return false;
+    if (!composer) return { ok: false, reason: 'no_composer' };
+    if (getComposerText(composer).length > 0) {
+      return { ok: false, reason: 'draft_present' };
+    }
 
     clearComposer(composer);
     await sleep(120);
@@ -172,7 +330,8 @@
     insertTextIntoComposer(composer, `@${CONFIG.appMentionName}`);
 
     let pickedMention = false;
-    const deadline = Date.now() + 1400;
+    const mentionWaitMs = document.hidden ? 4500 : 1800;
+    const deadline = Date.now() + mentionWaitMs;
     while (Date.now() < deadline) {
       const option = findMentionOption(CONFIG.appMentionName);
       if (option) {
@@ -180,63 +339,554 @@
         pickedMention = true;
         break;
       }
-      await sleep(100);
+      await sleep(120);
     }
 
-    await sleep(pickedMention ? 220 : 120);
+    await sleep(pickedMention ? 240 : 160);
     insertTextIntoComposer(composer, ` ${CONFIG.resumeSuffix}`);
     await sleep(260);
 
-    const sendBtn = findSendButton();
-    if (sendBtn) {
-      sendBtn.click();
-      return true;
+    const sendDeadline = Date.now() + (document.hidden ? 2500 : 1200);
+    while (Date.now() < sendDeadline) {
+      const sendBtn = findSendButton();
+      if (sendBtn) {
+        sendBtn.click();
+        return { ok: true, reason: 'sent' };
+      }
+      await sleep(120);
     }
 
     // 兜底模拟 Enter 发送
     composer.dispatchEvent(
       new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
     );
-    return true;
+    return { ok: true, reason: 'sent' };
+  }
+
+  function isMentionMenuOpen() {
+    if (findMentionOption(CONFIG.appMentionName)) return true;
+    const composer = findComposer();
+    if (!composer) return false;
+    const text = getComposerText(composer);
+    if (!/(?:^|\s)@[^\s]*$/.test(text)) return false;
+    const nodes = document.querySelectorAll(
+      '.cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="option"], .cdk-overlay-container .mat-mdc-option'
+    );
+    for (const n of nodes) {
+      if (isVisible(n)) return true;
+    }
+    return false;
+  }
+
+  function hasMentionChip(composer, appName) {
+    if (!composer) return false;
+    const target = appName.toLowerCase();
+    const chipSelectors = [
+      '[data-mention]',
+      '[data-extension]',
+      '.mention',
+      'span[contenteditable="false"]',
+      'button[aria-label]',
+    ];
+    for (const sel of chipSelectors) {
+      const nodes = composer.querySelectorAll(sel);
+      for (const n of nodes) {
+        const txt = (n.innerText || n.textContent || n.getAttribute('aria-label') || '').trim().toLowerCase();
+        if (txt.includes(target)) return true;
+      }
+    }
+    return false;
+  }
+
+  function moveCaretToEnd(composer) {
+    composer.focus();
+    if (composer.tagName === 'TEXTAREA' || composer.tagName === 'INPUT') {
+      const len = (composer.value || '').length;
+      composer.setSelectionRange(len, len);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel) return;
+    const target = composer.querySelector('p:last-of-type') || composer;
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  async function autoAttachMentionAndSend(composer) {
+    if (!composer || isAutoMentionSending || isTriggering) return;
+    isAutoMentionSending = true;
+    updateAutoMentionBtn('自动@：挂载中...');
+    try {
+      moveCaretToEnd(composer);
+      const curText = getComposerText(composer);
+      const prefix = curText && !/\s$/.test(curText) ? ' ' : '';
+      insertTextIntoComposer(composer, `${prefix}@${CONFIG.appMentionName}`);
+
+      let pickedMention = false;
+      const deadline = Date.now() + (document.hidden ? 4500 : 1800);
+      while (Date.now() < deadline) {
+        const option = findMentionOption(CONFIG.appMentionName);
+        if (option) {
+          option.click();
+          pickedMention = true;
+          break;
+        }
+        await sleep(100);
+      }
+
+      await sleep(pickedMention ? 220 : 140);
+
+      const sendDeadline = Date.now() + 1200;
+      let sent = false;
+      while (Date.now() < sendDeadline) {
+        const sendBtn = findSendButton();
+        if (sendBtn) {
+          sendBtn.click();
+          sent = true;
+          break;
+        }
+        await sleep(100);
+      }
+
+      if (!sent) {
+        composer.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true })
+        );
+      }
+      reportCurrentSession({ resetBackoff: true });
+    } catch (err) {
+      console.error('[web-ai-local-mcp auto-mention]', err);
+    } finally {
+      isAutoMentionSending = false;
+      updateAutoMentionBtn();
+    }
+  }
+
+  function installAutoMentionInterceptors() {
+    if (autoMentionInterceptorsInstalled) return;
+    autoMentionInterceptorsInstalled = true;
+
+    document.addEventListener(
+      'keydown',
+      (ev) => {
+        if (isAutoMentionSending || isTriggering) return;
+        if (!ev.isTrusted) return;
+        if (ev.key !== 'Enter' || ev.shiftKey || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+        if (ev.isComposing || ev.keyCode === 229) return;
+        const composer = findComposer();
+        if (!composer || !composer.contains(ev.target)) return;
+        if (isMentionMenuOpen() || isGenerating()) return;
+        if (getComposerText(composer).length === 0) return;
+        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+          reportCurrentSession({ resetBackoff: true });
+          return;
+        }
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        autoAttachMentionAndSend(composer);
+      },
+      true
+    );
+
+    document.addEventListener(
+      'click',
+      (ev) => {
+        if (isAutoMentionSending || isTriggering) return;
+        if (!ev.isTrusted) return;
+        const btn =
+          ev.target && ev.target.closest
+            ? ev.target.closest(
+                'button.send-button, button[aria-label*="Send" i], button[aria-label*="发送"], button[mattooltip*="Send" i], button[mattooltip*="发送"]'
+              )
+            : null;
+        if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
+        const composer = findComposer();
+        if (!composer || isGenerating()) return;
+        if (getComposerText(composer).length === 0) return;
+        if (!autoMentionEnabled || hasMentionChip(composer, CONFIG.appMentionName)) {
+          reportCurrentSession({ resetBackoff: true });
+          return;
+        }
+
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        autoAttachMentionAndSend(composer);
+      },
+      true
+    );
+  }
+
+  const APPROVE_ALWAYS_LABELS = new Set([
+    '始终允许',
+    '总是允许',
+    '一律允许',
+    '一律允許',
+    '始終允許',
+    '總是允許',
+    'always allow',
+  ]);
+  const APPROVE_ONCE_LABELS = new Set([
+    '允许一次',
+    '仅允许一次',
+    '本次允许',
+    '允許一次',
+    '僅允許一次',
+    'allow once',
+    'allow this time',
+  ]);
+  const APPROVE_PLAIN_LABELS = new Set(['允许', '允許', 'allow']);
+  const REJECT_SIBLING_LABELS = new Set([
+    '拒绝',
+    '拒絕',
+    '不允许',
+    '不允許',
+    '取消',
+    '拒絶',
+    'cancel',
+    'deny',
+    'decline',
+    "don't allow",
+    'do not allow',
+    'reject',
+  ]);
+  const APPROVE_FORBIDDEN_CONTEXT_RE =
+    /(?:删除对话|删除此对话|delete\s+chat|断开连接|移除连接|disconnect|remove\s+app|退出登录|sign\s+out|cookie|通知权限|桌面通知|browser\s+notifications?|剪贴板|clipboard|摄像头|camera|麦克风|microphone|位置信息|获取位置|geolocation)/i;
+  const APPROVE_STRONG_MCP_RE =
+    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具调用|调用工具|扩展程序|关联应用|connected\s+app|run_command|edit_file|write_file|read_file|tool\s+call)/i;
+  const APPROVE_POSITIVE_CONTEXT_RE =
+    /(?:web\s*ai\s*local\s*mcp|\bmcp\b|工具|tool|扩展|extension|关联应用|connected\s+app|是否允许|请求权限|运行|执行|调用|访问|allow\s+.+\s+to|confirm\s+action|permission)/i;
+  const ICON_CLASS_RE =
+    /(?:^|\s)(?:mat-icon|material-icons|material-symbols|google-symbols|google-material-icons)/;
+
+  function getCleanButtonText(btn) {
+    if (!btn) return '';
+    let raw = '';
+    if (btn.childNodes && btn.childNodes.length > 0) {
+      const parts = [];
+      const walk = (node) => {
+        if (!node) return;
+        if (node.nodeType === 3) {
+          parts.push(node.nodeValue || '');
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const el = node;
+        const tag = (el.tagName || '').toUpperCase();
+        const cls = typeof el.className === 'string' ? el.className : '';
+        if (
+          el.getAttribute('aria-hidden') === 'true' ||
+          el.getAttribute('role') === 'img' ||
+          tag === 'MAT-ICON' ||
+          tag === 'SVG' ||
+          tag === 'STYLE' ||
+          tag === 'SCRIPT' ||
+          (cls && ICON_CLASS_RE.test(cls))
+        ) {
+          return;
+        }
+        for (const child of el.childNodes) walk(child);
+      };
+      walk(btn);
+      raw = parts.join(' ');
+    }
+    if (!raw.trim()) {
+      raw = btn.innerText || btn.textContent || btn.getAttribute('aria-label') || '';
+    }
+    return raw.replace(/\s+/g, ' ').trim();
+  }
+
+  function classifyApproveLabel(label) {
+    const norm = String(label || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    if (!norm) return 0;
+    const compact = /[\u4e00-\u9fff]/.test(norm) ? norm.replace(/\s+/g, '') : norm;
+    if (APPROVE_ALWAYS_LABELS.has(norm) || APPROVE_ALWAYS_LABELS.has(compact)) return 1;
+    if (APPROVE_ONCE_LABELS.has(norm) || APPROVE_ONCE_LABELS.has(compact)) return 2;
+    if (APPROVE_PLAIN_LABELS.has(norm) || APPROVE_PLAIN_LABELS.has(compact)) return 3;
+    return 0;
+  }
+
+  function findPermissionContainer(btn) {
+    if (!btn || !btn.closest) return null;
+    // 1. 模态弹窗/浮层优先直接作为容器
+    const modal = btn.closest('mat-dialog-container, [role="dialog"], [role="alertdialog"], .cdk-overlay-pane');
+    if (modal) return modal;
+
+    // 2. 内联卡片：向上寻找最小卡片祖先（遇到 model-response/main 即止），避免被整条长回复的文本污染
+    const stopSelector = 'model-response, [data-message-author-role="model"], .response-container, main, chat-window';
+    let cur = btn.parentElement;
+    for (let depth = 0; cur && depth < 6; depth += 1) {
+      if (cur === document.body || cur === document.documentElement) break;
+      if (cur.matches && cur.matches(stopSelector)) break;
+      const visibleBtns = Array.from(cur.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      if (visibleBtns.length >= 2 && visibleBtns.length <= 6) {
+        const textLen = String(cur.innerText || cur.textContent || '').trim().length;
+        if (textLen >= 8 && textLen <= 1500) return cur;
+      }
+      cur = cur.parentElement;
+    }
+
+    // 3. 兜底回退到最近的回复容器或直接父节点
+    return btn.closest('model-response, [data-message-author-role="model"], .response-container') || btn.parentElement;
+  }
+
+  function clickApproveElement(el) {
+    try {
+      if (typeof el.focus === 'function') el.focus({ preventScroll: true });
+    } catch (_) {}
+    if ((el.tagName || '').toUpperCase() !== 'BUTTON') {
+      for (const type of ['pointerdown', 'mousedown', 'pointerup', 'mouseup']) {
+        try {
+          el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window }));
+        } catch (_) {}
+      }
+    }
+    el.click();
+  }
+
+  function tryAutoApprovePermission() {
+    if (!autoApproveEnabled) return false;
+    const now = Date.now();
+    const elapsed = now - lastAutoApproveAt;
+    if (elapsed < CONFIG.autoApproveCooldownMs) {
+      if (approveCooldownTimer === null) {
+        approveCooldownTimer = setTimeout(() => {
+          approveCooldownTimer = null;
+          tryAutoApprovePermission();
+        }, CONFIG.autoApproveCooldownMs - elapsed + 30);
+      }
+      return false;
+    }
+
+    const controlBar = document.getElementById('web-ai-local-mcp-control-bar');
+    const candidates = Array.from(
+      document.querySelectorAll(
+        'mat-dialog-container button, [role="dialog"] button, [role="alertdialog"] button, .cdk-overlay-pane button, main button, chat-window button, model-response button, mat-dialog-container [role="button"], [role="dialog"] [role="button"], [role="alertdialog"] [role="button"], .cdk-overlay-pane [role="button"], model-response [role="button"]'
+      )
+    );
+
+    const byContainer = new Map();
+    for (const btn of candidates) {
+      if (!btn) continue;
+      const lastClicked = clickedApproveButtons.get(btn);
+      if (lastClicked && now - lastClicked < CONFIG.autoApproveButtonRetryMs) continue;
+      if (controlBar && controlBar.contains(btn)) continue;
+      if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+      let label = getCleanButtonText(btn);
+      let priority = classifyApproveLabel(label);
+      if (priority === 0) {
+        const aria = String(btn.getAttribute('aria-label') || '').trim();
+        const ariaPriority = classifyApproveLabel(aria);
+        if (ariaPriority > 0) {
+          label = aria;
+          priority = ariaPriority;
+        }
+      }
+      if (priority === 0) continue;
+      const container = findPermissionContainer(btn);
+      if (!container) continue;
+      let group = byContainer.get(container);
+      if (!group) {
+        group = [];
+        byContainer.set(container, group);
+      }
+      group.push({ btn, label, priority });
+    }
+
+    for (const [container, items] of byContainer.entries()) {
+      // 取尾部 2000 字符，确保长回复底部的确认卡片文案不会被头部截断
+      const containerText = String(container.innerText || container.textContent || '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(-2000);
+      if (!containerText || APPROVE_FORBIDDEN_CONTEXT_RE.test(containerText)) continue;
+
+      const allBtns = Array.from(container.querySelectorAll('button, [role="button"]')).filter((b) => isVisible(b));
+      const hasRejectSibling = allBtns.some((b) => {
+        const t = getCleanButtonText(b).toLowerCase();
+        const compact = /[\u4e00-\u9fff]/.test(t) ? t.replace(/\s+/g, '') : t;
+        return REJECT_SIBLING_LABELS.has(t) || REJECT_SIBLING_LABELS.has(compact);
+      });
+      const hasStrongMcpContext = APPROVE_STRONG_MCP_RE.test(containerText);
+      const hasPositiveContext = hasStrongMcpContext || APPROVE_POSITIVE_CONTEXT_RE.test(containerText);
+
+      // 按优先级排序：始终允许(1) > 允许一次(2) > 允许(3)
+      items.sort((a, b) => a.priority - b.priority);
+      const best = items[0];
+
+      // 安全护栏：
+      // - 「始终允许」需具备强 MCP/工具特征，或同时满足正向权限上下文与拒绝/取消兄弟按钮
+      // - 「允许一次」/「允许」必须同时满足存在拒绝/取消按钮 且 具备正向权限上下文，严防误点无关按钮
+      const allowed =
+        best.priority === 1
+          ? hasStrongMcpContext || (hasPositiveContext && hasRejectSibling)
+          : hasPositiveContext && hasRejectSibling;
+      if (!allowed) continue;
+
+      clickedApproveButtons.set(best.btn, now);
+      try {
+        clickApproveElement(best.btn);
+      } catch (err) {
+        console.error('[web-ai-local-mcp auto-approve]', err);
+        continue;
+      }
+      lastAutoApproveAt = Date.now();
+      autoApproveCount += 1;
+      updateAutoApproveBtn(`自动允许：已点${best.label}`);
+      if (autoApproveFeedbackTimer !== null) clearTimeout(autoApproveFeedbackTimer);
+      autoApproveFeedbackTimer = setTimeout(() => {
+        autoApproveFeedbackTimer = null;
+        updateAutoApproveBtn();
+      }, 1800);
+      reportCurrentSession({ resetBackoff: true });
+      return true;
+    }
+    return false;
   }
 
   function createStatusPill() {
-    const id = 'web-ai-local-mcp-resume-pill';
-    if (document.getElementById(id)) return;
-    const pill = document.createElement('button');
-    pill.id = id;
-    pill.type = 'button';
-    pill.style.cssText = [
+    const barId = 'web-ai-local-mcp-control-bar';
+    if (document.getElementById(barId)) return;
+
+    const bar = document.createElement('div');
+    bar.id = barId;
+    bar.style.cssText = [
       'position:fixed',
       'right:18px',
       'bottom:18px',
       'z-index:2147483640',
-      'padding:7px 12px',
+      'display:flex',
+      'align-items:center',
+      'gap:6px',
+      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
+    ].join(';');
+
+    const baseBtnCss = [
+      'padding:7px 11px',
       'border-radius:999px',
       'border:1px solid rgba(148,163,184,0.38)',
       'background:rgba(15,23,42,0.88)',
       'color:#f8fafc',
       'font-size:12px',
-      'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif',
       'cursor:pointer',
       'box-shadow:0 4px 14px rgba(0,0,0,0.28)',
       'backdrop-filter:blur(8px)',
-      'transition:opacity 0.15s ease',
+      'transition:opacity 0.15s ease,border-color 0.15s ease',
     ].join(';');
+
+    const mentionBtn = document.createElement('button');
+    mentionBtn.id = 'web-ai-local-mcp-auto-mention-btn';
+    mentionBtn.type = 'button';
+    mentionBtn.tabIndex = -1;
+    mentionBtn.style.cssText = baseBtnCss;
+    mentionBtn.title = '开启后，发送普通消息时自动在末尾附带 @Web AI Local MCP 蓝标';
+    mentionBtn.addEventListener('mousedown', (ev) => {
+      // 防止点击悬浮胶囊抢走输入框焦点，避免随后按 Enter 误触发按钮把开关切回灰色
+      ev.preventDefault();
+    });
+    mentionBtn.addEventListener('click', () => {
+      autoMentionEnabled = !autoMentionEnabled;
+      localStorage.setItem(CONFIG.autoMentionStorageKey, String(autoMentionEnabled));
+      updateAutoMentionBtn();
+      mentionBtn.blur();
+    });
+
+    const pill = document.createElement('button');
+    pill.id = 'web-ai-local-mcp-resume-pill';
+    pill.type = 'button';
+    pill.tabIndex = -1;
+    pill.style.cssText = baseBtnCss;
     pill.title = '点击切换 MCP 自动续接开关；按住 Shift 点击清零计数';
+    pill.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
     pill.addEventListener('click', (ev) => {
       if (ev.shiftKey) {
         consecutiveCount = 0;
         updatePill();
+        pill.blur();
         return;
       }
       enabled = !enabled;
       localStorage.setItem(CONFIG.storageKey, String(enabled));
       if (enabled) consecutiveCount = 0;
       updatePill();
+      pill.blur();
     });
-    document.body.appendChild(pill);
+
+    const approveBtn = document.createElement('button');
+    approveBtn.id = 'web-ai-local-mcp-auto-approve-btn';
+    approveBtn.type = 'button';
+    approveBtn.tabIndex = -1;
+    approveBtn.style.cssText = baseBtnCss;
+    approveBtn.title =
+      '开启后，自动点击 MCP 工具调用权限确认（优先「始终允许」，无则回退「允许一次」/「允许」）；Shift+点击清零计数';
+    approveBtn.addEventListener('mousedown', (ev) => {
+      ev.preventDefault();
+    });
+    approveBtn.addEventListener('click', (ev) => {
+      if (ev.shiftKey) {
+        autoApproveCount = 0;
+        updateAutoApproveBtn();
+        approveBtn.blur();
+        return;
+      }
+      autoApproveEnabled = !autoApproveEnabled;
+      localStorage.setItem(CONFIG.autoApproveStorageKey, String(autoApproveEnabled));
+      updateAutoApproveBtn();
+      approveBtn.blur();
+    });
+
+    bar.appendChild(approveBtn);
+    bar.appendChild(mentionBtn);
+    bar.appendChild(pill);
+    document.body.appendChild(bar);
+    updateAutoApproveBtn();
+    updateAutoMentionBtn();
     updatePill();
+  }
+
+  function updateAutoApproveBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-auto-approve-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(52,211,153,0.85)';
+      return;
+    }
+    if (autoApproveEnabled) {
+      btn.textContent = `自动允许：开 (${autoApproveCount})`;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(52,211,153,0.75)';
+    } else {
+      btn.textContent = `自动允许：关 (${autoApproveCount})`;
+      btn.style.opacity = '0.62';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+    }
+  }
+
+  function updateAutoMentionBtn(extra = '') {
+    const btn = document.getElementById('web-ai-local-mcp-auto-mention-btn');
+    if (!btn) return;
+    if (extra) {
+      btn.textContent = extra;
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(96,165,250,0.75)';
+      return;
+    }
+    if (autoMentionEnabled) {
+      btn.textContent = '自动@：开';
+      btn.style.opacity = '0.96';
+      btn.style.borderColor = 'rgba(96,165,250,0.75)';
+    } else {
+      btn.textContent = '自动@：关';
+      btn.style.opacity = '0.62';
+      btn.style.borderColor = 'rgba(148,163,184,0.38)';
+    }
   }
 
   function updatePill(extra = '') {
@@ -261,33 +911,143 @@
 
   async function pollLoop() {
     createStatusPill();
-    if (!enabled || isTriggering) return;
+    // 优先检测并自动点击 MCP 工具调用权限确认弹窗（即使正在生成中或已暂停自动续接也可独立工作）
+    tryAutoApprovePermission();
+    if (location.pathname !== lastPathname) {
+      lastPathname = location.pathname;
+      consecutiveCount = 0;
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      const switchedResp = getLatestModelResponse();
+      if (switchedResp && switchedResp.text) {
+        awaitingPostSwitchSnapshot = false;
+        if (hasStandaloneSentinel(switchedResp.text)) {
+          lastHandledFingerprint = `${location.pathname}::${switchedResp.count}::${switchedResp.text.slice(-260)}`;
+        } else {
+          lastHandledFingerprint = '';
+        }
+      } else {
+        // 新会话历史消息尚未渲染完成，等待首条可见消息落定后再标记为已读，防止误触发旧暗号
+        awaitingPostSwitchSnapshot = true;
+        lastHandledFingerprint = '';
+      }
+      updatePill();
+      reportCurrentSession();
+      return;
+    }
+    if (awaitingPostSwitchSnapshot) {
+      const switchedResp = getLatestModelResponse();
+      if (!switchedResp || !switchedResp.text) return;
+      awaitingPostSwitchSnapshot = false;
+      if (hasStandaloneSentinel(switchedResp.text)) {
+        lastHandledFingerprint = `${location.pathname}::${switchedResp.count}::${switchedResp.text.slice(-260)}`;
+      }
+      return;
+    }
+    if (!enabled || isTriggering || isAutoMentionSending) return;
     if (consecutiveCount >= CONFIG.maxConsecutive) {
       updatePill();
       return;
     }
     if (Date.now() - lastTriggerAt < CONFIG.cooldownMs) return;
-    if (isGenerating()) return;
+    const generatingNow = isGenerating();
+    if (generatingNow) {
+      if (!wasGenerating) {
+        wasGenerating = true;
+        reportCurrentSession({ resetBackoff: true });
+      }
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      return;
+    }
+    wasGenerating = false;
 
     const latest = getLatestModelResponse();
     if (!latest || !latest.text) return;
 
-    // 仅检测回复末尾 260 字符内是否包含暗号，避免误触发前文引用
-    const tail = latest.text.slice(-260);
-    if (!tail.includes(CONFIG.sentinel)) return;
+    // 仅当末尾 3 行包含独立 [NEED_MCP_RESUME] 或兼容旧会话显式续接提示时触发
+    if (!hasStandaloneSentinel(latest.text)) {
+      pendingStableFingerprint = '';
+      pendingStableTicks = 0;
+      return;
+    }
 
+    const tail = latest.text.slice(-260);
     const fingerprint = `${location.pathname}::${latest.count}::${tail}`;
     if (fingerprint === lastHandledFingerprint) return;
 
+    // 连续两次检查均未在生成中且末尾指纹一致，避免流式间隙提前触发
+    if (fingerprint !== pendingStableFingerprint) {
+      pendingStableFingerprint = fingerprint;
+      pendingStableTicks = 1;
+      return;
+    }
+    pendingStableTicks += 1;
+    if (pendingStableTicks < 2) return;
+
     isTriggering = true;
-    lastHandledFingerprint = fingerprint;
-    updatePill('正在续接...');
+    pendingStableFingerprint = '';
+    pendingStableTicks = 0;
+    updatePill(document.hidden ? '后台移交无头续接...' : '正在续接...');
     try {
-      const ok = await triggerAutoResume();
-      if (ok) {
+      // 当标签页处于后台时，Chrome 会冻结焦点与 Angular 浮层渲染；
+      // 优先通知本机 MCP 无头 Chrome 守护进程代发 @Web AI Local MCP 继续，不抢占桌面焦点。
+      if (document.hidden) {
+        const remote = await localBridgePost(
+          '/activity/watcher/trigger',
+          {
+            url: location.href,
+            title: document.title || '',
+            account_email: detectCurrentGoogleEmail(),
+            fingerprint,
+          },
+          50000
+        );
+        if (remote && remote.ok) {
+          lastHandledFingerprint = fingerprint;
+          consecutiveCount += 1;
+          lastTriggerAt = Date.now();
+          updatePill(`无头已续接 (${consecutiveCount})`);
+          return;
+        }
+        if (remote && (remote.reason === 'in_progress' || remote.reason === 'timeout' || remote.reason === 'cooldown')) {
+          // 无头端已在处理或冷却中，避免回退到页面内造成双重发送
+          updatePill(remote.reason === 'timeout' ? '无头处理超时' : '无头处理中...');
+          return;
+        }
+        // 若无头守护未开启或本机桥不可达，回退到页面内发送逻辑（或等切回前台自动重试）
+      }
+
+      const outcome = await triggerAutoResume();
+      if (outcome.ok) {
+        lastHandledFingerprint = fingerprint;
         consecutiveCount += 1;
         lastTriggerAt = Date.now();
         updatePill(`已续接 (${consecutiveCount})`);
+      } else if (outcome.reason === 'draft_present') {
+        // 前台输入框已有用户草稿时，不覆盖草稿，改为移交无头 Chrome 独立配置代发续接
+        updatePill('保留草稿 · 移交无头续接...');
+        const remote = await localBridgePost(
+          '/activity/watcher/trigger',
+          {
+            url: location.href,
+            title: document.title || '',
+            account_email: detectCurrentGoogleEmail(),
+            fingerprint,
+          },
+          50000
+        );
+        if (remote && remote.ok) {
+          lastHandledFingerprint = fingerprint;
+          consecutiveCount += 1;
+          lastTriggerAt = Date.now();
+          updatePill(`无头已续接 · 草稿已保留 (${consecutiveCount})`);
+        } else if (remote && (remote.reason === 'in_progress' || remote.reason === 'cooldown')) {
+          updatePill('无头处理中 · 草稿已保留');
+        } else {
+          lastHandledFingerprint = fingerprint;
+          updatePill('有草稿已跳过');
+        }
       } else {
         updatePill('未找到输入框');
       }
@@ -300,13 +1060,70 @@
     }
   }
 
+  function scheduleApproveCheck() {
+    if (!autoApproveEnabled || approveMutationTimer !== null) return;
+    approveMutationTimer = setTimeout(() => {
+      approveMutationTimer = null;
+      tryAutoApprovePermission();
+    }, 220);
+  }
+
+  function scheduleMutationCheck() {
+    if (mutationTimer !== null) return;
+    mutationTimer = setTimeout(() => {
+      mutationTimer = null;
+      pollLoop();
+    }, 900);
+  }
+
+  function startBackgroundHeartbeat() {
+    setInterval(pollLoop, CONFIG.pollIntervalMs);
+    try {
+      const workerCode = `setInterval(() => postMessage('tick'), ${CONFIG.pollIntervalMs});`;
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const worker = new Worker(URL.createObjectURL(blob));
+      worker.onmessage = () => {
+        if (autoApproveEnabled) tryAutoApprovePermission();
+        if (enabled && !isTriggering && !isAutoMentionSending) pollLoop();
+      };
+    } catch (_) {
+      // 若页面 CSP 禁止 Blob Worker，则自动退回主线程 setInterval + MutationObserver
+    }
+  }
+
   // 启动时先把当前页面已有的最新一条标记为已读，避免刷新页面时误触发旧暗号
   setTimeout(() => {
     const initResp = getLatestModelResponse();
-    if (initResp && initResp.text && initResp.text.slice(-260).includes(CONFIG.sentinel)) {
+    if (initResp && hasStandaloneSentinel(initResp.text)) {
       lastHandledFingerprint = `${location.pathname}::${initResp.count}::${initResp.text.slice(-260)}`;
     }
     createStatusPill();
-    setInterval(pollLoop, CONFIG.pollIntervalMs);
+    installAutoMentionInterceptors();
+    startBackgroundHeartbeat();
+    reportCurrentSession();
+    setInterval(() => reportCurrentSession(), 60000);
+    if (document.body) {
+      const observer = new MutationObserver(() => {
+        if (autoApproveEnabled) scheduleApproveCheck();
+        if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
+      });
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (autoApproveEnabled) scheduleApproveCheck();
+      if (enabled && !isTriggering && !isAutoMentionSending) scheduleMutationCheck();
+    });
+    window.addEventListener('storage', (ev) => {
+      if (ev.key === CONFIG.autoApproveStorageKey) {
+        autoApproveEnabled = ev.newValue !== 'false';
+        updateAutoApproveBtn();
+      } else if (ev.key === CONFIG.autoMentionStorageKey) {
+        autoMentionEnabled = ev.newValue !== 'false';
+        updateAutoMentionBtn();
+      } else if (ev.key === CONFIG.storageKey) {
+        enabled = ev.newValue !== 'false';
+        updatePill();
+      }
+    });
   }, 1500);
 })();

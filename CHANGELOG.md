@@ -2,13 +2,122 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.0.1] - 2026-12-10
+
+### Added
+- **Tampermonkey Auto-Approve for MCP Permission Dialogs (`scripts/gemini-mcp-auto-resume.user.js` v1.6.1)**:
+  - Automatically clicks Gemini Web MCP tool-call permission prompts during active turns (including Chat mode with custom thinking levels), prioritizing **Always allow** (`始终允许` / `总是允许` / `一律允许` / `Always allow`), falling back to **Allow once** (`允许一次` / `Allow once`), and then **Allow** (`允许` / `Allow`).
+  - Adds strict safety guards: scopes to the smallest modal or inline permission card (tail-sliced to avoid long-reply contamination), blocks unrelated browser/account prompts (delete chat, disconnect app, sign out, cookies, notifications, clipboard, camera, microphone, geolocation), supports split-span CJK labels & `aria-label` fallback, retries via a 4-second `WeakMap` cooldown, and adds an independent floating toggle pill (`自动允许：开 (N)` synced across tabs).
+- **System Auto Light/Dark Theme for Activity Monitor (`static/activity.html`)**:
+  - Upgraded the `/activity` header theme button to a 3-state cycle (**Auto / 跟随系统 → Light / 浅色 → Dark / 深色**), defaulting to `system` with real-time `prefers-color-scheme` tracking, cross-tab `storage` sync (including `localStorage.clear()`), and a synchronous `<head>` pre-paint script to eliminate FOUC in dark mode.
+
+## [v2.0.0] - 2026-12-10
+
+### Breaking Changes — Tool Consolidation (35 → 20 Default / 21 Opt-In)
+- **High-Cohesion Tool Matrix with Strict Read/Write Separation (`server.py`)**:
+  - Consolidated 35 overlapping MCP tools into **20 default tools** (21 when `MCP_ALLOW_GUI_SUDO=1`) while keeping high-frequency Read-Only (`readOnlyHint=True`) and Read-Write tools strictly separated so clients preserve silent auto-approval:
+    - **`read_file`** (RO): Unified `read_file` + `batch_read_files` + `get_file_info` + `get_file_outline` via `mode="content"|"outline"|"info"` and `files` batch list (water-filling byte budget, per-item `mode`/`symbol`/negative `start_line`, plus top-5 `difflib` fuzzy symbol suggestions on miss).
+    - **`search_files`** (RO): Unified `search_files` + `batch_search_files` + `search_and_read` via `mode="matches"|"files"|"symbols"` and `queries` batch list (all 3 modes supported in both single and batch queries).
+    - **`edit_file`** (RW): Unified `edit_file` + `batch_edit_files` + `batch_edit_and_verify` via `edits` batch list (with top-level `path` as default) and `verify_command` + `verify_cwd` + `rollback_on_verify_fail` (pre-validates `command` permission, safety rules, and high-risk approval before modifying any file).
+    - **`run_command`** (RW): Unified `run_command` + `batch_run_commands` + `start_background_command` via `commands` parallel pool, `background=True`, `interactive=True` (implies `background=True`), and `output_mode="auto"`.
+    - **`wait_background_job`** (RO) & **`control_background_job`** (RW): Unified the 5 background-job management tools (`list`/`get`/`wait` in `wait_background_job`, `stop`/`input` in `control_background_job`).
+    - **`skills`** (RO): Unified `list_skills` + `read_skill` (non-empty `name` reads; empty lists/searches).
+    - **`read_project_memory`** (RO): Unified `list_project_memory` + `read_project_memory` (non-empty `memory_id` reads; empty lists/searches).
+    - **`read_handoff`** (RO) & **`write_handoff`** (RW): Split `session_handoff` + `get_recent_handoff` cleanly by read/write boundary (`load`/`list`/`recent` vs. `save`/`clear`).
+  - Enhanced **`inspect_project`** with lightweight counts of discovered Skills, project memories, and handoff snapshots so agents know in 1 call what context exists.
+
+### Improved — Protocol-Native Routing & Open-Source Privacy Decoupling
+- **MCP-Native Fast-Routing Guidance (`server.py`)**: Rewrote `SERVER_INSTRUCTIONS` and tool docstrings to embed parameter selection rules and v1→v2 mappings directly in the MCP protocol layer (no global `AGENTS.md` pollution for local agents).
+- **Generic Environment Hooks (`local_subagent.py`, `sandbox_mac.py`, `headless_resume.py`, `scripts/*.mjs`, `.env.example`)**:
+  - Decoupled all private CLI/profile references into generic opt-in environment hooks: `LOCAL_MCP_EXTERNAL_AI_CMD`, `LOCAL_MCP_EXTRA_PROTECTED_DIRS`, `LOCAL_MCP_EXTERNAL_ACCOUNTS_DIR`, and `MCP_HEADLESS_CHROME_BIN`.
+- **Activity Monitor Compatibility (`activity_monitor.py`)**: Added icons, clean labels, and action categories for all v2.0.0 tools while preserving full display compatibility for historical v1 tool names in `activity.jsonl`.
+
+## [v1.17.0] - 2026-12-10
+
+### Added — Task Efficiency & Parallel Execution Pack
+- **`wait_background_job`（多任务长轮询等待，`server.py`）**：
+  - 支持单次静默阻塞等待 1–6 个后台任务（`wait_for="any"` 任一完成立即唤醒，`wait_for="all"` 全部完成或超时返回；已完成的任务在 `any` 模式下 0s 立即返回），超时上限 80s 严格避开 Cloudflare Tunnel 100s 断连；完成后自动按 `digest` + 错误簇保真摘要返回，并复用 `_collect_bg_job_notifications` 透传盘中便签与其他后台卡死提醒。
+- **`batch_run_commands`（并行命令池，`server.py`）**：
+  - 单次调用可并发执行最多 6 条互不依赖的终端命令（`max_concurrency` 1–4，共享 85s 批次总截止时间与 36 KB 总预算），启动前统一完成权限、安全规则与串行高危审批校验，取消/超时自动终止进程组并回收子进程。
+- **`search_and_read`（搜索并直读完整符号体，`server.py`）**：
+  - 将「搜索 → 查大纲 → 读函数/类体」3 轮往返合并为 1 轮：按 AST/大纲自动映射命中行到最内层完整函数/类并去重，标注 `>` 命中行；大符号自动聚焦命中行窗口，非符号上下文窗口自动裁剪防重叠，严格执行单文件上限、单行截断与 32 KB 总字节硬帽。
+- **`batch_edit_and_verify`（原子批量修改 + 立即校验，`server.py`）**：
+  - 改文件前先预检编辑结构、命令权限、安全规则与高危审批，原子写入后立刻执行验证命令（如 `py_compile`/`pytest`/`swift build`）；支持 `rollback_on_verify_fail=True`，验证失败时按规范路径加锁并二次安全校验后自动回滚全部修改文件。
+- **监控分类同步 (`activity_monitor.py`)**：为 4 个新工具补齐图标、中文标签与统计分类，避免 `batch_edit_and_verify` 重复计入文件编辑次数。
+
+## [v1.16.0] - 2026-12-10
+
+### Added & Improved
+- **网页监控局域网可控、公网严格只读 (`remote_view.py`, `activity_monitor.py`, `server.py`, `static/activity.html`)**：
+  - 手机在同一 Wi-Fi 下扫描「家里 Wi-Fi 局域网直连」二维码登录后，可在 `/activity` 直接切换权限模式、审批高危命令、回滚文件/检查点、发送盘中便签、开关沙箱与触发热重启（顶栏显示「局域网可控监控」）。
+  - 公网 Cloudflare 隧道与公网 IP 访问继续保持严格只读（顶栏显示「公网只读监控」）；全链路实施通道绑定 Cookie（`expected_channel="lan"`）、私网 CIDR（RFC1918 + IPv6 ULA/Link-Local）+ `.local` 防 DNS Rebinding、代理头拦截（阻断 nginx/frp/ngrok 等本地反代）与同源 CSRF 校验，且 `/activity/mobile-access*` 密钥管理继续严格限定仅 Mac 本机 `127.0.0.1` 访问。
+- **P0 — `run_command` 脱敏落盘 + 保真摘要 (`server.py`)**：
+  - `raw` 超长或 `digest` 折叠/超长时，先经 `redact_secrets` 脱敏再以 `0600` + `O_NOFOLLOW` 写入 `~/.cache/web-ai-local-mcp/spill/`（`0700` 目录 + 自动清理超过 24 小时或 20 份旧日志）。
+  - 返回「开头 + 去重错误簇（±1 行）+ 结尾」定额摘要（单行超长 JSON 自动退化为字符级首尾截断），并附落盘路径供 `read_file`/`search_files` 无损精查。
+- **P1 — `read_file(symbol=...)` 符号直读与截断导航 (`server.py`)**：
+  - 新增 `symbol` 可选参数支持 5 级严格优先级匹配（精确限定名 → 精确短名 → 忽略大小写限定名 → 忽略大小写短名 → 子串），多匹配返回脱敏候选列表。
+  - 文件截断时展示全文件总行数与总大小，并自动附带「未读部分符号大纲」（上限 40 项 / 2500 字节）。
+- **P2 — `search_files` / `batch_search_files` 上下文行 (`server.py`)**：
+  - 新增 `context_lines`（0–5，批量查询支持单条覆盖），自动合并重叠区间、跨文件插入 `--`、块级原子写入防孤立上下文，并在 `max_results` 处保留最后一条命中的后置上下文；配 `24 KB` 单查询 / `48 KB` 批量硬帽。
+- **P3 — `batch_read_files` 注水动态配额与 `batch_edit_files` 一次性汇总报错 (`server.py`)**：
+  - `batch_read_files` 支持按 `symbol` 读取，采用注水配额 + 后续文件保留预算 + 单块硬帽，小文件余量自动流向大文件且前序大文件不会饿死后续小文件。
+  - `batch_edit_files` 在保持全有或全无原子性的前提下，一次校验完所有文件并汇总全部失败项与最接近匹配提示。
+
+## [v1.15.0] - 2026-12-10
+
+### Changed
+- **本地多模态工具升级为 `ask_local_ai` 并默认走 AI Studio 网页每日免费额度 (`local_subagent.py`, `server.py`, `activity_monitor.py`, `.env.example`)**：
+  - 将原 `run_local_subagents` 重命名为更贴合日常视觉/文件分析场景的 `ask_local_ai`，新增单任务快捷入参 `prompt` + `files`（同时保留多任务 `tasks` 列表），默认 `sync_swarm_board=False` 避免看图时覆盖正在进行的 Swarm 看板。
+  - 默认 `backend="aistudio_web"` 改为通过本地外部多模态 CLI 走 Google AI Studio 网页版每日免费额度池，**零 API 消耗**，并在子进程环境中自动剔除 `GOOGLE_AI_STUDIO_API_KEY` / `GEMINI_API_KEY` / `MCP_SECRET`；同时支持 `backend="aistudio_only"` 与显式 `backend="api"`。
+  - 强化安全与稳定性护栏：全链路双检 `secrets_guard`、符号链接与非常规文件拦截、`\x00` 清洗、文本附件流式限长读取与 100 KB UTF-8 参数上限（附 `E2BIG` 友好提示）、单会话 `asyncio.Lock` 串行排队，以及 `TimeoutError` / `CancelledError` 统一进程组清理；`activity_monitor.py` 保留旧 `run_local_subagents` 映射兼容历史日志。
+
+### Fixed & Polished
+- **`/activity` 宽屏顶栏与设置弹窗排版优化 (`static/activity.html`)**：宽屏下采用两栏停靠与全宽网格对齐，权限切换栏移至分隔线下方，修复窄屏设置弹窗溢出。
+- **油猴自动续接脚本升级至 `v1.5.1` (`scripts/gemini-mcp-auto-resume.user.js`)**：修复点击自动 `@` 胶囊按钮时抢占输入框焦点的问题，并增强多标签页状态同步。
+
+## [v1.14.0] - 2026-12-10
+
+### Added
+- **低内存无头守护与 3 分钟空闲自动退出 (`scripts/headless-resume-worker.mjs`, `headless_resume.py`)**：
+  - 为无头 Chrome 启用低内存参数（禁用 GPU/扩展/翻译、限制渲染进程数与 V8 堆上限）、CDP 拦截图片/字体/音视频加载，并在空闲满 3 分钟后通过串行队列自动关闭无头进程释放内存；支持非 macOS 平台自动发现 `chrome-headless-shell`。
+  - 巡检新增阶梯退避（连续空闲后逐步拉长至 45 秒与 240 秒），并在油猴脚本发送新消息或进入生成态时通过 `reset_backoff` 立即恢复高频巡检。
+- **多账号邮箱自动路由与油猴脚本 `v1.5.0` (`scripts/gemini-mcp-auto-resume.user.js`, `server.py`, `headless_resume.py`)**：
+  - 油猴脚本仅从顶部账号栏识别当前登录的 Google 邮箱并随注册/触发上报，后端按邮箱自动匹配绑定 `acct-*` 无头配置；遇到未配置无头账号的邮箱时明确标记 `unregistered_account` 而不再静默回落默认账号。
+- **`/activity` 监控页升级 (`static/activity.html`, `sandbox_mac.py`, `hooks_engine.py`, `remote_view.py`)**：
+  - 数据面板各板块开关与筛选模式持久化到 `localStorage`，刷新或热更新不再重置；「盘中便签」纳入菜单栏可自定义显隐，并优化窄屏排版让灰色说明文字完整展示。
+  - 优化主区层级与响应式观感：「筛选与搜索」移至「项目」下方与「现在在做什么」上方并升级为分段胶囊样式，「运行中后台任务」移至「现在在做什么」下方，深色模式同步适配。
+  - 登录窗口运行中时显示醒目 `Cmd+Q` 彻底退出提示条，会话列表新增 `[account_id]` 前缀。
+  - 集成手机端只读监控分享链接、macOS 原生 Seatbelt 沙箱开关（`sandbox-exec`）与零噪音改后语法校验 / `.mcp-rules.json` 路径规则引擎。
+- **中英双语文档同步到 `v1.14.0` (`README.md`, `README.zh-CN.md`)**：
+  - 新增「全新安装」与「老用户升级配齐多账号无头续接」两段可一键复制给 AI Agent 的配置提示词，并补齐多账号无头续接、手机只读监控、macOS 沙箱与工具全表说明。
+
+### Fixed
+- **macOS 钥匙串隔离与防误清 Cookie 护栏 (`scripts/headless-resume-worker.mjs`)**：
+  - macOS 默认继续使用本机 `Google Chrome --headless=new` 以复用 `Chrome Safe Storage` 钥匙串（避免 `chrome-headless-shell` 读 `Chromium Safe Storage` 导致无法解密登录态）；`injectCookiesIntoBrowser` 写入前强制校验源配置包含非空、未过期、归属 `google.com` 的登录态 Cookie，杜绝清空已有登录配置。
+
+## [v1.13.0] - 2026-12-09
+
+### Added
+- **本地监控页交互式提问工具 (`ask_user_question`)**：
+  - 新增 `interactive_handoff.py` 与 MCP 工具 `ask_user_question`，支持通过 `/activity` 实时监控页向用户发起单选、多选或自由输入的交互式提问，并附带 macOS `osascript` 桌面通知与精确倒计时。
+  - 在 `server.py` 新增 `POST /activity/question-answer` 路由并在 `/activity/events` 中推送 `pending_questions` 队列；`activity_monitor.py` 采用按卡片增量 DOM 更新与中文输入法 `isComposing` 保护，多条提问并存时互不打断输入。
+- **跨账号 / 跨窗口会话接力工具 (`session_handoff`)**：
+  - 新增 MCP 工具 `session_handoff`（支持 `save`、`load`、`list`、`clear`），将任务目标、已完成/待办项、修改文件列表、Swarm 看板进度与安全采集的 Git 状态持久化至 `~/.gemini-local-mcp/session_handoff.json`，并可选同步导出项目根目录 `ACTIVE_SESSIONS.md`。
+
+### Fixed & Hardened
+- **多轮自动审查与安全收敛**：
+  - `safety.py`：完善引号感知 `_split_top_level_segments` 与 `_scan_cmd_sub`，拦截嵌套命令替换中的高危操作并放行引号内管道及 `git rebase --abort/--continue`。
+  - `local_subagent.py`：改用唯一临时文件路径、独立进程组 `os.killpg` 清理、初始化超时关闭客户端、`account_status != AVAILABLE` 判定及非空 `TimeoutError` 错误信息。
+  - `scripts/gemini-mcp-auto-resume.user.js` 升级至 `v1.1.0`：仅匹配回复末行独立 `[NEED_MCP_RESUME]` 标记，增加 2 轮去抖、草稿保护、SPA 延迟渲染追踪，以及 Mac `Command + H` 隐藏 Chrome 窗口与后台标签页下的 `MutationObserver` + `visibilitychange` 兼容。
+  - `interactive_handoff.py` & `server.py`：补齐 `session_handoff` 写/清权限锁校验、全路径符号链接与受保护文件拦截、跨进程 `fcntl.flock` 文件锁、`git -c` 安全只读参数及入参类型归一化。
+
 ## [v1.12.0] - 2026-12-09
 
 ### Added
 - **三层组合方案解决子代理唤醒回合丢失本地 MCP 通道**：
   - **第一层前端自动续接脚本 (`scripts/gemini-mcp-auto-resume.user.js`)**：监听 `gemini.google.com` 回复末尾的 `[NEED_MCP_RESUME]` 握手标记，自动触发 `@Web AI Local MCP` 应用选择、填入 `继续` 并发送，内置右下角开关状态胶囊、指纹去重、冷却期与连续触发上限；同步在 `server.py` 新增仅限本机访问的一键安装路由 `GET /scripts/gemini-mcp-auto-resume.user.js`。
   - **第二层协议级指令增强 (`server.py`)**：强化 `SERVER_INSTRUCTIONS`，引导跨轮保持 `Web AI Local MCP` 活跃、丢失通道时输出 `[NEED_MCP_RESUME]`，并优先调用 `run_local_subagents` 进行同回合并发子代理调度。
-  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从 `img-gen-cli` 无头 Chrome 账号 2 (`acct-2`) 提取完整 `.google.com` / `gemini.google.com` Cookie 并基于 `gemini-webapi` 并发调度最多 5 个临时子代理，纯消耗账号 2 网页订阅额度，不调用 API Key，也不混入 `jev-cli` 流程；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
+  - **第三层本地并发子代理通道 (`local_subagent.py` + `run_local_subagents`)**：新增只读工具 `run_local_subagents`，通过 CDP 从独立无头 Chrome 账号配置（如 `acct-2`）提取完整 `.google.com` / `gemini.google.com` Cookie 并并发调度最多 5 个临时子代理，纯消耗网页订阅额度，不调用 API Key，与主会话完全隔离；自动同步状态到 `/activity` Swarm 看板并在 `secrets_guard.py` 保护 `~/.gemini-local-mcp/web_fallback_cookies.json`。
 
 ## [v1.11.1] - 2026-12-09
 

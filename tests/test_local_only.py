@@ -44,6 +44,16 @@ check = base.check
 
 FORBIDDEN_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-Ip")
 KNOWN_ROUTES = {"/activity", "/activity/events"}          # 從 2026-12-07 就在的兩條：清單取得到的前提
+# 上游 v2.0 的背景自動續跑：給 Gemini 頁面上的 userscript 叫，刻意放行「本機、沒帶 Origin」的 JSON POST，
+# 也不看 Sec-Fetch-Site（瀏覽器的跨站請求仍被 application/json 的預檢與 Origin 白名單擋下）。可寫模式照上游；
+# 唯讀模式整條關掉（read_only_routes）。
+WATCHER_BRIDGE = {"/activity/watcher/register", "/activity/watcher/trigger"}
+# 乾淨的本機請求（空的 JSON）就會起外部程式的路由：對照組不打（login 會用新的設定檔開一個看得見的 Chrome 讓人登入）
+SPAWNS_ON_CLEAN = {"/activity/watcher/login"}
+# fork_layer.route_refusal 在唯讀模式關掉的路由（/m/{token} 不在 /activity 底下，另外打）
+READ_ONLY_REFUSED = {"/activity/rollback", "/activity/checkpoints/rollback", "/activity/watcher/toggle",
+                     "/activity/watcher/login", "/activity/watcher/register", "/activity/watcher/trigger",
+                     "/activity/mobile-access", "/activity/mobile-access/rotate"}
 
 
 def png(width: int, height: int) -> bytes:
@@ -136,6 +146,8 @@ def local_only(port: int, routes: list[tuple[str, bool]]) -> None:
     for path, is_post in restart_last:
         if path == "/activity/restart":
             continue        # 乾淨的請求會真的重啟服務，放到最後單獨做（hot_restart）
+        if path in SPAWNS_ON_CLEAN:
+            continue        # 乾淨的請求會真的開一個 Chrome 視窗（2026-12-11 第一次跑就開了一個）；只驗下面的 403
         method = "POST" if is_post else "GET"
         status, text = request(port, method, path, clean_post_headers(port) if is_post else None, "{}" if is_post else None)
         check(status not in (0, 403), f"對照組：{method} {path} 乾淨的本機請求不是 403（這條路是通的）", f"{status} {text[:80]}")
@@ -152,10 +164,11 @@ def local_only(port: int, routes: list[tuple[str, bool]]) -> None:
             hit(f"只多帶 {name}", clean | {name: "203.0.113.9"})
         hit("只把 Host 換成隧道網域", clean, host="example-tunnel.trycloudflare.com")
         if is_post:
-            hit("沒有 Origin 也沒有 Sec-Fetch-Site", {"Content-Type": "application/json"})
+            if path not in WATCHER_BRIDGE:
+                hit("沒有 Origin 也沒有 Sec-Fetch-Site", {"Content-Type": "application/json"})
+                hit("Sec-Fetch-Site 是 cross-site", clean | {"Sec-Fetch-Site": "cross-site"})
             hit("Content-Type 不是 application/json", clean | {"Content-Type": "text/plain"})
             hit("Origin 是別的網站", clean | {"Origin": "http://evil.example"})
-            hit("Sec-Fetch-Site 是 cross-site", clean | {"Sec-Fetch-Site": "cross-site"})
 
 
 def hot_restart(port: int, proc: subprocess.Popen) -> None:
@@ -174,6 +187,10 @@ def hot_restart(port: int, proc: subprocess.Popen) -> None:
           "可寫模式：乾淨的本機請求觸發熱重啟，服務換了一個實例（上游功能沒被合併弄壞）", f"{status} {text[:80]} {before}→{after}")
 
 
+def routes_now(code: Path, ws: Path) -> list[tuple[str, bool]]:
+    return [(p, post) for p, post in registered_routes(code, ws) if p.startswith("/activity")]
+
+
 def read_only_routes(code: Path, ws: Path) -> None:
     proc, port, _secret = start(code, ws, None)
     info = health(port)
@@ -189,6 +206,20 @@ def read_only_routes(code: Path, ws: Path) -> None:
             statuses.append((status, "read_only" in text))
     check(all(s == (403, True) for s in statuses) and victim.read_text(encoding="utf-8") == "keep\n",
           "唯讀：/activity/rollback 對任何編號都拒絕（403、講明是唯讀），工作區的檔沒被動到", str(statuses))
+    # 上游 v2.0 新增、fork 在唯讀模式關掉的路由：乾淨的本機請求也回 403、講明是唯讀
+    present = {p for p, _ in routes_now(code, ws)}
+    other = sorted((READ_ONLY_REFUSED - {"/activity/rollback"}) & present)
+    got = {}
+    for path in other:
+        method = "GET" if path == "/activity/mobile-access" else "POST"
+        status, text = request(port, method, path, clean_post_headers(port) if method == "POST" else None,
+                               "{}" if method == "POST" else None)
+        got[path] = (status, "read_only" in text)
+    check(len(other) == len(READ_ONLY_REFUSED) - 1 and all(v == (403, True) for v in got.values()),
+          "唯讀：上游 v2.0 會寫檔、起無頭瀏覽器、開手機遠端檢視的路由都回 403（講明是唯讀）", str(got))
+    status, text = request(port, "GET", "/m/abcdefghijklmnop")
+    check(status == 403 and "read_only" in text and "set-cookie" not in text.lower(),
+          "唯讀：手機登入網址 /m/<token> 回 403、不發 cookie", f"{status} {text[:80]}")
     stop(proc, code, port)
 
 

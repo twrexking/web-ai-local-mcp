@@ -30,12 +30,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 SRC = Path(os.environ.get("SERVER_DIR") or REPO).resolve()
 PY = sys.executable
-MUTATING = {"write_file", "edit_file", "run_command", "start_background_command", "stop_background_job", "save_project_memory"}
-READING = {"list_files", "read_file", "search_files", "list_skills", "read_skill"}
+# upstream v2.0 (2026-12-11): start/stop/send_job_input -> control_background_job, session_handoff save -> write_handoff
+MUTATING = {"write_file", "edit_file", "run_command", "control_background_job", "save_project_memory", "write_handoff"}
+READING = {"list_files", "read_file", "search_files", "skills"}
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單：兩邊照同一份抄就對不出錯）
-READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
-                      "get_recent_handoff", "list_project_memory", "read_project_memory",
-                      "get_file_info", "get_file_outline", "batch_read_files"}
+# upstream v2.0 folded the twelve reviewed tools into seven (read_file / search_files / skills / read_project_memory
+# take the old ones as modes); see fork_layer.READ_ONLY_TOOLS
+READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "skills", "read_project_memory",
+                      "read_handoff"}
 MAIN_ANCHOR = "def main() -> None:\n"
 HOOK_A = "MCPServer = fork_layer.guarded(MCPServer)\n"
 HOOK_B = "fork_layer.install(globals())\n"
@@ -72,6 +74,11 @@ def check(ok: bool, label: str, detail: str = "") -> None:
 def base_env(workspace: Path, read_only: str | None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("MCP_") and k != "LOCAL_MCP_WORKSPACE"}
     env["LOCAL_MCP_WORKSPACE"] = str(workspace)
+    # 上游 v2.0 會在 ~/.gemini-local-mcp 建手機檢視密鑰、背景續跑的 Chrome 設定檔與交接快照。2026-12-11 合併時
+    # 測試沒隔開 HOME，打一遍路由就在真的家目錄建了那個資料夾（還起了一個 Chrome）。一律指到測試自己的暫存目錄。
+    fake_home = workspace.parent / "test-home"
+    fake_home.mkdir(exist_ok=True)
+    env["HOME"] = str(fake_home)
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     if read_only is not None:
@@ -175,7 +182,7 @@ def main() -> int:
             check(not leaked and not not_ro and READING <= set(tools),
                   f"MCP_READ_ONLY {label}：寫入類工具一個都沒註冊，讀取類都在", f"多出 {leaked}；非唯讀標註 {not_ro}；共 {len(tools)}")
         tools = registered(code, ws, None)
-        check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的十二個",
+        check(set(tools) == READ_ONLY_EXPECTED, "唯讀：註冊的工具恰好是已審的七個",
               f"多 {sorted(set(tools) - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - set(tools))}")
         # 給模型的指示與服務描述：唯讀模式不能提到它沒有的工具（上游的文字會叫模型主動存記憶、起背景命令）
         absent = ("save_project_memory", "write_file", "edit_file", "run_command", "start_background_command",
@@ -331,6 +338,26 @@ def main() -> int:
         refuses(no_a, "自檢：少了接點 A（guarded），唯讀模式拒絕啟動", "hook A")
         no_b = variant("no-hook-b", lambda t: t.replace(HOOK_B, "", 1))
         refuses(no_b, "自檢：少了接點 B（install），唯讀模式拒絕啟動", "hook B")
+
+        # 3h. 上游換了起服務的方式、fork 的掛載點一個都沒經過（2026-12-11 合 v2.0 時真的發生：main() 不再呼叫
+        # mcp.run()，啟動自檢與咽喉層整段沒跑）。第二道：唯讀模式在自檢跑完之前一律不服務。
+        bypass = variant("bypass-start", lambda t: t.replace(
+            "starlette_app = mcp.streamable_http_app(", "starlette_app = type(mcp).__mro__[1].streamable_http_app(mcp, ", 1))
+        results = {}
+        logs = {}
+        for value in ("0", None):
+            proc, port, secret, info = start_server(bypass, ws, value)
+            if info:
+                results[value] = asyncio.run(call(f"http://127.0.0.1:{port}/mcp/{secret}", "read_file",
+                                                  {"path": str(ws / "seed.txt")}))
+            logs[value] = "".join(stop(proc))
+        rw = results.get("0", ([], False, "沒起來"))
+        ro = results.get(None, ([], True, "沒起來"))
+        check(rw[1] and "seed" in rw[2], "自檢：繞過掛載點的啟動方式在可寫模式照常可讀（對照組：變體起得來、呼叫走得通）", str(rw[1:]))
+        check(None in results and not ro[1] and "seed" not in ro[2] and "start-up checks did not run" in ro[2],
+              "自檢：繞過掛載點起的服務，唯讀模式一個呼叫都不服務（講明自檢沒跑）", str(ro[1:]))
+        check("Access mode:" not in logs.get(None, ""), "自檢：那個變體真的沒經過掛載點（沒印存取模式；前提）",
+              logs.get(None, "")[-200:])
     finally:
         for p in _procs:
             if p.poll() is None:

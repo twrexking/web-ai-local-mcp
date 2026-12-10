@@ -155,7 +155,7 @@ def journey(root: Path) -> None:
     status, body, swapped = b.restart()
     check(status == 200 and swapped and b.proc.poll() is None,
           "沒改 .env：不用確認，唯讀模式下熱重啟真的換了一個實例", f"{status} {body} swapped={swapped}")
-    skills = b.call("list_skills", {"query": "hidden"})[1]
+    skills = b.call("skills", {"query": "hidden"})[1]
     check(DENY in b.reads(bb / "b.txt") and SKILL_CANARY not in skills and b.log().count("Read allowlist (2 roots)") == 2,
           "重啟之後讀取範圍與咽喉層都還在（家目錄的 skill 讀不到、啟動訊息印了第二次）", skills[:120])
 
@@ -275,7 +275,7 @@ def journey(root: Path) -> None:
     check(status == 409 and "不限制" in str(body.get("message", "")) and "變寬" in str(body.get("message", "")),
           "改成 MCP_READ_ROOTS=*：確認文字警告範圍變成不限制", str(body))
     status, body, swapped = b.restart(force=True)
-    skills = b.call("list_skills", {"query": "hidden"})[1]
+    skills = b.call("skills", {"query": "hidden"})[1]
     check(swapped and b.health().get("read_roots") == "unrestricted" and SKILL_CANARY in skills,
           "對照組：不限制之後，家目錄那個 skill 讀得到（金絲雀是活的）", f"{b.health()} {skills[:120]}")
 
@@ -293,11 +293,11 @@ def journey(root: Path) -> None:
     check(status == 409 and "唯讀" in str(body.get("message", "")), "可寫改回唯讀：一樣先確認", str(body))
     status, body, swapped = b.restart(force=True)
     names, _ = b.call("read_file", {"path": str(b.ws / "in.txt")})
-    skills = b.call("list_skills", {"query": "hidden"})[1]
+    skills = b.call("skills", {"query": "hidden"})[1]
     info = b.health()
     check(swapped and info.get("mode") == "read-only" and info.get("read_roots") == 1 and "write_file" not in names
-          and len(names) == 12 and SKILL_CANARY not in skills and DENY in b.reads(a / "a.txt"),
-          "切回唯讀：十二個工具、只剩工作區、咽喉層重新裝上（那個 skill 又讀不到了）", f"{info} {names} {skills[:80]}")
+          and set(names) == base.READ_ONLY_EXPECTED and SKILL_CANARY not in skills and DENY in b.reads(a / "a.txt"),
+          "切回唯讀：已審的唯讀工具、只剩工作區、咽喉層重新裝上（那個 skill 又讀不到了）", f"{info} {names} {skills[:80]}")
 
     # ── 唯讀模式下，.env 裡的視覺命令重啟後照樣不執行 ──
     marker = root / "vision-ran.txt"

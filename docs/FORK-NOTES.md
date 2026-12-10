@@ -24,21 +24,32 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 
 ## 唯讀模式（2026-12-07；2026-12-08 改成名單制）
 
-預設唯讀。唯讀模式只註冊這十二個工具，其餘的在網頁端的工具清單裡沒有，硬呼叫會回未知工具：
+預設唯讀。唯讀模式只註冊這七個工具，其餘的在網頁端的工具清單裡沒有，硬呼叫會回未知工具：
 
-`list_files`、`read_file`、`read_image`、`search_files`、`list_skills`、`read_skill`、`get_recent_handoff`、`list_project_memory`、`read_project_memory`、`get_file_info`、`get_file_outline`、`batch_read_files`（後三個 2026-12-09 加，上游 v1.11–v1.12）
+`list_files`、`read_file`、`read_image`、`search_files`、`skills`、`read_project_memory`、`read_handoff`
+
+上游 v2.0（2026-12-11 合併）把工具從 35 支併成 20 支，原本的十二個唯讀工具變成上面七個，功能沒少：
+
+| v2.0 之前 | 現在 |
+|---|---|
+| `get_file_info`、`get_file_outline`、`batch_read_files` | `read_file(mode="info")`、`read_file(mode="outline")`、`read_file(files=[...])` |
+| `batch_search_files`（之前排除） | `search_files(queries=[...])`；另有新的 `mode="files"`、`mode="symbols"` |
+| `list_skills`、`read_skill` | `skills(query=...)`、`skills(name=...)` |
+| `list_project_memory` | `read_project_memory`（不帶 `memory_id`） |
+| `get_recent_handoff` | `read_handoff(action="recent")`；`load`／`list` 讀跨帳號接力快照（見下面） |
 
 一個工具要同時符合兩件事才會被註冊：上游把它標成唯讀，**而且**名字在 `fork_layer.py` 的 `READ_ONLY_TOOLS` 裡。
 名單上每一個都是讀過程式才列的。所以：
 
-- 寫檔、跑命令、存記憶的工具（`write_file`、`edit_file`、`run_command`、`start_background_command`、`stop_background_job`、`save_project_memory`、`run_admin_command`）不註冊，就算開了 `MCP_ALLOW_GUI_SUDO` 也一樣。
+- 寫檔、跑命令、存記憶的工具（`write_file`、`edit_file`、`run_command`、`control_background_job`、`save_project_memory`、`write_handoff`、`worktree_manage`、`swarm_board`、`run_admin_command`）不註冊，就算開了 `MCP_ALLOW_GUI_SUDO` 也一樣。
 - 上游之後新增的工具預設不出現，不管上游把它標成什麼。啟動時會印一行 `NEW tool(s) annotated read-only but not reviewed yet`，點名還沒看過的。
-- 讀過、決定不要的寫在 `READ_ONLY_EXCLUDED`，啟動時就不再提它。現在有六個：
-  - `get_background_job`、`list_background_jobs`：唯讀模式起不了背景工作，沒有東西可查。2026-12-08 之前這兩個有註冊（工具數從 11 變 9）。
+- 讀過、決定不要的寫在 `READ_ONLY_EXCLUDED`，啟動時就不再提它。現在有五個：
+  - `wait_background_job`（v2.0，原 `get_background_job`、`list_background_jobs`）：唯讀模式起不了背景工作，沒有東西可等。
   - `capture_simulator`（上游 v1.7.x）：上游標成唯讀，實際會建目錄、刪舊截圖、起 `xcrun simctl`、寫 PNG。
-  - `run_local_subagents`（上游 v1.12.0）：拿第二個 Gemini 帳號的 Chrome cookie 把提示與檔案送出去，還會起 node／Chrome。
-  - `batch_search_files`（上游 v1.11）：直接呼叫 `_search_files_body`，不經入口檢查；而且 4 執行緒反而比逐支慢（2026-12-09 實測，見「效率紀錄」小節）。不自己改成單趟掃描（決定 2026-12-09）：搜尋只佔讀取呼叫的 6%（18／310），工作區小，替換上游函式每次合併都要重對；要改等上游。
+  - `capture_web_page`（v2.0）：用 node 起無頭 Chrome 打開一個網址截圖。不是讀本機檔，咽喉層也會擋那個子行程。
+  - `ask_local_ai`（原 `run_local_subagents`，v1.15 改名）：把提示與檔案送到另一個 AI 帳號（AI Studio 網頁或第二個 Gemini 帳號），還會起 node／Chrome。
   - `inspect_project`（上游 v1.11）：跑的 git 命令不在 `read_guard._GIT_ARGV` 裡，唯讀模式下 Git 那段一定空白；其餘就是列目錄＋規則檔＋記憶標題，用既有工具做得到。
+- 2026-12-09 排除的 `batch_search_files` 在 v2.0 併進 `search_files(queries=)`，沒辦法只排除那個用法，所以改成在清單層擋範圍外的資料夾（見下面 v2.0 那段）。當時另一個排除理由「4 執行緒比逐支慢」上游沒改，只是慢、不是安全問題。
 
 開關是環境變數 `MCP_READ_ONLY`，寫在 `.env`：
 
@@ -63,8 +74,19 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
   - 新路由 `/activity/permission`、`/activity/confirm-mode`、`/activity/approval`、`/scripts/gemini-mcp-auto-resume.user.js` 都先過 `is_local_only_request`（POST 另要同源）。前三條改的是權限檔位、高危確認開關與待批准佇列，唯讀模式本來就沒有寫入工具，不會因此變寬，不進 `route_refusal()`。
   - 新工具的決定：開 `get_file_info`、`get_file_outline`、`batch_read_files`，排除 `run_local_subagents`、`batch_search_files`、`inspect_project`（理由在上面排除清單）。
   - `batch_read_files` 的入口檢查分兩層：`_wrap_batch_read()` 先把範圍外的檔挑出來各回一句拒絕、只把範圍內的交給上游（全在範圍外就不呼叫上游）；`_read_file_body` 也在 `ENTRY_POINTS` 裡，當第二層。要先挑的原因：上游整批只記一筆活動紀錄，目標是第一個檔、狀態固定 ok，第一個檔在範圍外時監控頁會出現一筆「範圍外、成功」（2026-12-09 測試抓到）。突變：只拿掉第一層，只有活動紀錄那格紅、拒絕訊息照樣出現；兩層都拿掉，三格紅。
-  - `batch_read_files` 的排序（2026-12-09，同一層 `_wrap_batch_read()`，兩種模式都做）：先取上游會讀的前 6 個（拒絕某一個不會把第 7 個補進來，超過的回一句「其餘 N 個沒讀」），再由小到大排才交給上游。上游的預算照「剩下的 ÷ 剩下的檔數」從前往後分，大檔排前面會被切、後面的小檔把預算剩下來。指定 `start_line`＋`end_line` 的項目用「行數 × 200 位元組」估（上限是檔案大小；200 是猜的，猜大只會排得比較後面、分到比較多）。被切時「从第 N 行继续」那行提示會被上游照位元組一起切掉：包裝層看到切斷的記號就補一行「用 read_file 從 start_line=N 接著讀」（2026-12-09，`_with_resume_hints()`），N 是那一段最後顯示的行號——那一行可能只有一半，所以指它本身、不是下一行。
+  - `batch_read_files` 的排序（2026-12-09，同一層 `_wrap_batch_read()`，兩種模式都做；**2026-12-11 拿掉排序**，見下面 v2.0 那段，其餘照舊）：先取上游會讀的前 6 個（拒絕某一個不會把第 7 個補進來，超過的回一句「其餘 N 個沒讀」），再由小到大排才交給上游。上游的預算照「剩下的 ÷ 剩下的檔數」從前往後分，大檔排前面會被切、後面的小檔把預算剩下來。指定 `start_line`＋`end_line` 的項目用「行數 × 200 位元組」估（上限是檔案大小；200 是猜的，猜大只會排得比較後面、分到比較多）。被切時「从第 N 行继续」那行提示會被上游照位元組一起切掉：包裝層看到切斷的記號就補一行「用 read_file 從 start_line=N 接著讀」（2026-12-09，`_with_resume_hints()`），N 是那一段最後顯示的行號——那一行可能只有一半，所以指它本身、不是下一行。
   - `batch_read_files` 有檔被擋時（2026-12-09）：回覆第一行寫「本批幾個：讀取幾個、攔截幾個」（上游那句「共 1 个文件」讀起來像全部讀完了），拒絕說明只寫一次、被擋的路徑列在最後（`_denied_note()`）。之前是每個被擋的檔各貼一遍同樣的說明。活動紀錄照舊每個被擋的檔一筆。
+
+- **上游 v2.0.1 合併（2026-12-11，上游 40 筆）**：
+  - **啟動方式變了，fork 的啟動掛載點整段沒跑**：v2.0 的 `main()` 不再呼叫 `mcp.run()`，改成自己組 `mcp.streamable_http_app()` 交給 uvicorn。fork 原本只掛在 `run()` 上，於是啟動自檢、印存取模式、**裝咽喉層**全部沒發生，唯讀模式只剩入口檢查那一層，測試裡 `search_files`、`read_project_memory`、skill 資源都讀到了範圍外的金絲雀。自檢本身也沒跑，所以沒有拒絕啟動。修法兩道：`guarded()` 另外掛 `streamable_http_app()` 與 `sse_app()`（`run()` 最後也會走到這兩個，只跑一次）；唯讀模式在 `before_serving()` 跑完之前，每個工具／資源／prompt 呼叫一律拒絕（`_refuse_if_not_checked()`）。上游下次再換啟動方式，結果是「不服務」而不是「沒有咽喉層照樣服務」；`test_read_only.py` 的 3h 用一個繞過所有掛載點的變體驗這件事。
+  - **工具名單**：照上面的對照表換成七個。入口檢查的函式都還在、路徑參數名沒變；活動紀錄的工具名改成模型實際呼叫的那個（`skills`、`read_handoff`、`read_file`…）。
+  - **`search_files` 的三條新路**：`queries=` 每組可以帶自己的 `path`，上游用執行緒直接跑搜尋本體；`mode="symbols"` 走 `_search_and_read_sync`；`mode="files"` 從工具本體裡定義的閉包直接呼叫 `_search_files_only_body`。咽喉層會把範圍外的變成「查無」，讀起來像答案，所以三條都在入口擋：`_wrap_batch_search()` 跟 `_wrap_batch_read()` 一樣在清單層挑掉範圍外的組（每組的資料夾＝自己的 `path`，沒有就用外層的，跟上游取法相同）；另外兩個進 `ENTRY_POINTS`。閉包換不掉，它在被擋之後還會自己記一筆 ok 的活動紀錄，所以 `_search_files_only_body` 被擋時設一個旗標，`install()` 包過的 `record_activity` 看到就略過下一筆。
+  - **`read_file(files=)` 的 info／outline 項目**走 `_get_file_info_body`／`_get_file_outline_body`，不經 `_read_file_body`，只靠清單層那一道擋（測試有一格專門打這個）。
+  - **`read_handoff` 的 `load`／`list`**：讀 `~/.gemini-local-mcp/session_handoff.json`。上游讀之前先 `mkdir` 那個資料夾再開鎖檔；咽喉層擋得到開檔、沒有 `mkdir` 的稽核事件，所以遠端一個呼叫會先在家目錄建出資料夾、再因開檔被擋而丟例外。現在那個資料夾不在可讀範圍時直接回一句說明、不碰檔案系統（包 `server.py` 的 `session_handoff`）；列進範圍就照常讀。
+  - **新路由**：`/activity/checkpoints/rollback`（寫檔）、`/activity/watcher/{toggle,login,register,trigger}`（用你 Chrome 的登入狀態起無頭瀏覽器去按「繼續」；register／trigger 還接受 Origin 是 `https://gemini.google.com` 的請求）、`/m/{token}` 與 `/activity/mobile-access`、`/activity/mobile-access/rotate`（手機掃 QR 後經隧道看監控頁，不用 MCP 密鑰；活動紀錄裡有讀過的路徑與片段）在唯讀模式一律 403（`_REFUSED_ROUTES`）。留著的：`/activity/checkpoints/diff`、`/activity/steering-note`、`/activity/sandbox/toggle`、`/activity/artifact-preview`，都只在本機、不寫遠端用得到的東西；`artifact-preview` 的遠端分支要先有手機 cookie，`/m/` 關掉就發不出來。
+  - **上游自己收緊的**：新的 `_LanReadOnlyGateMiddleware` 讓經隧道進來的請求只到得了 MCP 密鑰那條路與唯讀監控頁（還要檢視者 cookie），其餘 403。可寫模式下 watcher 那兩條仍放行「本機、沒帶 Origin」的 JSON POST（給 userscript），`test_local_only.py` 對它們豁免「沒有 Origin」「cross-site」兩格，理由寫在測試裡。
+  - **批次讀檔的排序拿掉**：上游 v1.16 改成先照預估量分配預算，2026-12-09 那組「大檔排第一會被切」的樣本上游原版已經不切。排序沒有作用、還讓回覆順序跟模型要的不一樣，所以拿掉；「只讀前 6 個」「拒絕訊息只寫一次」「被切時補從哪一行接著讀」照舊。`test_batch_read.py` 第 1 段留著當檢查：上游哪天又切了，那格會紅。
+  - 啟動時 `restore_watcher_config()` 會照 `~/.gemini-local-mcp` 裡存的設定恢復背景續跑；這台沒開過，唯讀模式下又開不起來，沒另外擋。
 
 ### 熱重啟會重新讀 `.env`（2026-12-08）
 
@@ -261,6 +283,12 @@ POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` �
 5. `tests/run-all.sh` 全綠才算合好，**合完一定要跑**。接點掉了或放錯位置、包裝的函式改名或少了參數、工具繞過註冊漏進來：這幾種測試會紅，真的重啟時唯讀模式也會拒絕啟動（結束碼 3，訊息點名是哪一項），`start.sh` 讀不到存取模式也不會開隧道。工具改走另一個函式（舊名字還在）這一種只有測試抓得到，啟動時不會擋。
 6. 重啟 `start.sh`，看啟動畫面：存取模式、可讀範圍、有沒有 `NEW tool(s)` 那一行。
 
+另外三件第 1 步的工具不會列、要自己看（2026-12-11 合 v2.0 時學到的）：
+
+- **上游怎麼起服務**：看 `def main()` 最後是 `mcp.run(...)`、`mcp.streamable_http_app(...)` 還是別的。fork 的啟動自檢與咽喉層掛在 `run()`／`streamable_http_app()`／`sse_app()` 上；上游改走第四種路時，唯讀模式會拒絕服務每個呼叫（不會靜默失守），但要在這裡補掛點。
+- **工具改成「一支多模式」**：舊工具消失、新工具多了 `mode`／`files`／`queries` 這類參數時，每個模式各走到哪個內部函式都要讀，入口檢查只包得到「工具本體呼叫的模組層函式」；工具本體裡自己定義的閉包包不到，要往下包它呼叫的那一個。
+- **測試不要碰真的家目錄**：上游新功能常把狀態寫在 `~/.gemini-local-mcp`。測試用的環境一律把 `HOME` 指到暫存目錄（`test_read_only.base_env()`），對每條路由打乾淨請求之前先看那條會不會起外部程式。
+
 什麼時候合：要讓網頁 AI 審東西之前，或上游出了想要的功能；平常不用追，但間隔不要超過兩週，差太多時第 4 步要讀的東西會變多。
 
 ### 效率紀錄：上游 v1.11 的批次工具（2026-12-09 實測）
@@ -289,12 +317,12 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 | 檔 | 驗什麼 |
 |---|---|
 | `test_fork_static.py` | 不起服務：`fork_layer.py` 向 `server.py` 拿的名字都在 `tools/upstream_check.py` 的監看名單裡、名單上的名字現在都找得到；`start.sh` 啟動畫面用的兩個小函式（抽出來單獨跑） |
-| `test_read_only.py` | 唯讀開關各種值、工具恰好十二個、指示與描述、啟動自檢（沒審過的工具、繞過註冊的工具、入口函式改名或少參數、兩個接點各自不見） |
+| `test_read_only.py` | 唯讀開關各種值、工具恰好是已審的七個、指示與描述、啟動自檢（沒審過的工具、繞過註冊的工具、入口函式改名或少參數、兩個接點各自不見、起服務的方式繞過所有掛載點） |
 | `test_rule_reminder.py` | 工作區就是 repo 時的規則提醒、symlink 去重 |
-| `test_read_roots.py` | 允許清單：判準單元、咽喉層單元、金絲雀（起真的服務把每個入口打一遍，回傳出現範圍外的唯一字串就是漏了）、故意不照慣例寫的工具 |
-| `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下的 rollback、`LOCAL_MCP_VISION_CMD` 不被執行；唯讀狀態列（資料是不是生效的那一份、不是本機請求拿不到、路徑裡的 `<`、可寫模式不改頁面、插入點不齊就不插） |
+| `test_read_roots.py` | 允許清單：判準單元、咽喉層單元、金絲雀（起真的服務把每個入口與每個模式打一遍，回傳出現範圍外的唯一字串就是漏了）、故意不照慣例寫的工具 |
+| `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下關掉的路由（rollback、checkpoints、watcher、手機檢視）、`LOCAL_MCP_VISION_CMD` 不被執行；唯讀狀態列（資料是不是生效的那一份、不是本機請求拿不到、路徑裡的 `<`、可寫模式不改頁面、插入點不齊就不插） |
 | `test_hot_reload.py` | 熱重啟重讀 `.env`：解析規則與工作區那一行跟 `start.sh` 實跑對帳、預覽的判準（不起服務）、咽喉層的放行條件、重啟函式失敗時還原、起真的服務一路改 `.env` 按重啟。`HOT_RELOAD_ONLY=unit`／`service` 只跑不起服務／起服務的部分 |
-| `test_batch_read.py` | `batch_read_files` 的 fork 包裝：由小到大排序後不被切（對照組用上游原版跑同一組會切）、兩種模式都排、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、行範圍照估的量排、同大小照原順序。突變六刀各自會紅 |
+| `test_batch_read.py` | `read_file(files=)` 的 fork 包裝：上游原版大檔排第一也不切（排序拿掉的前提）、照原順序、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、被切時補從哪一行接著讀 |
 | `test_prep_review.py` | `tools/prep_review.py`：提示檔的路徑怎麼抽、五段檢查各自會不通過、服務與設定不一致的四種樣子（用假服務）、分批清單每批守不守上限（用另一種寫法重算） |
 
 都在暫存副本上起真的服務、用 MCP 用戶端連進去，不碰這裡的密鑰與設定。

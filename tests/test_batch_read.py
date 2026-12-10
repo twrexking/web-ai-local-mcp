@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""batch_read_files 的 fork 包裝（fork_layer._wrap_batch_read）：先取上游會讀的前 N 個、拒絕範圍外的、再由小到大排。
+"""read_file(files=[...])（上游 v2.0 前叫 batch_read_files）的 fork 包裝（fork_layer._wrap_batch_read）：
+先取上游會讀的前 N 個、拒絕範圍外的、被上游照位元組切掉的補上從哪一行接著讀。
 
-為什麼要排：上游把預算照「剩下的 ÷ 剩下的檔數」從前往後分，大檔排前面會被切、後面的小檔把預算剩下來
-（2026-12-09 實測）。這支在副本裡直接呼叫 server._batch_read_files_sync（就是工具交給工作執行緒的那個函式），
-不起服務；對照組用 functools.wraps 留下的 __wrapped__（沒包的上游原版）跑同一組輸入，證明這組樣本分得出差別。
+2026-12-09～12-11 這層還會把清單由小到大排：當時上游把預算照「剩下的 ÷ 剩下的檔數」從前往後分，大檔排前面會被切。
+上游 v1.16 改成先照預估量分配（water-filling），同一組樣本不再切，排序就拿掉了；第 1 段留著當「上游還是不切」的檢查。
+這支在副本裡直接呼叫 server._batch_read_files_sync（就是工具交給工作執行緒的那個函式），不起服務；
+對照組用 functools.wraps 留下的 __wrapped__（沒包的上游原版）跑同一組輸入。
 
 寫入：只在系統暫存目錄建副本與假檔案，跑完刪掉；不碰這裡的 .env 與活動紀錄。
 """
@@ -97,23 +99,21 @@ def main() -> int:
         secret = write_lines(outside / "secret.txt", 3000)
         name = lambda p: str(p)  # noqa: E731
 
-        # ── 1. 由大到小給：包過的不切、順序變成由小到大；對照組（上游原版）同一組輸入會切 ──
+        # ── 1. 大檔排第一：上游原版已經不切（排序拿掉的前提）；包過的照原順序、一樣不切 ──
         files = [name(big)] + [name(p) for p in small]
         raw = run(code, ws, "0", {"files": files, "raw": True})
-        check(raw["cut"] == [name(big)], "對照組：上游原版吃同一組（大檔排第一）會把大檔切掉（樣本分得出差別）", str(raw["cut"]))
+        check(raw["cut"] == [] and len(raw["order"]) == 6,
+              "上游原版吃同一組（大檔排第一）不切（v1.16 的分配法；這格紅了就要把排序加回來）", str(raw["cut"]))
         got = run(code, ws, "0", {"files": files})
-        check(got["cut"] == [] and len(got["order"]) == 6, "可寫模式：包過之後六個都沒被切", f"cut={got['cut']} n={len(got['order'])}")
-        check(got["order"][-1] == name(big) and got["order"][:5] == [name(p) for p in small],
-              "可寫模式：輸出順序由小到大（大檔排到最後，同大小的照原順序）", str(got["order"]))
+        check(got["cut"] == [] and got["order"] == files, "可寫模式：包過之後照原順序、六個都沒被切",
+              f"cut={got['cut']} order={got['order']}")
         ro = run(code, ws, "", {"files": files})
-        check(ro["cut"] == [] and ro["order"][-1] == name(big), "唯讀模式：一樣排序、一樣不切", f"cut={ro['cut']} order={ro['order']}")
+        check(ro["cut"] == [] and ro["order"] == files, "唯讀模式：一樣照原順序、一樣不切", f"cut={ro['cut']} order={ro['order']}")
 
         # ── 2. 超過上限：只讀原清單的前 6 個，第 7、8 個不讀，並且講明 ──
-        # 第 7 個放一個小檔：排序若在截前 6 個之前做，它會擠掉 big 被讀到（big 不見、s2 出現兩次）
         eight = [name(p) for p in small] + [name(big), name(small[1]), name(huge)]
         got = run(code, ws, "0", {"files": eight})
-        check(len(got["order"]) == 6 and name(huge) not in got["order"] and sorted(got["order"]) == sorted(eight[:6]),
-              "超過上限：讀的就是原清單的前 6 個（排序不改變讀哪幾個）", str(got["order"]))
+        check(got["order"] == eight[:6], "超過上限：讀的就是原清單的前 6 個、照原順序", str(got["order"]))
         check("其餘 2 個沒讀" in got["text"], "超過上限：回覆講明其餘 2 個沒讀", got["text"][-200:])
 
         # ── 3. 唯讀模式：範圍外的排第一，被拒；不會因此把第 7 個補進來 ──
@@ -125,14 +125,11 @@ def main() -> int:
               "唯讀：前 6 個裡拒掉 1 個，只讀剩下 5 個，第 7 個（big）沒有補進來", str(got["order"]))
         check("其餘 1 個沒讀" in got["text"], "唯讀：第 7 個沒讀，回覆講明", got["text"][-200:])
 
-        # ── 4. 指定行範圍的大檔照估的量排序：只讀 20 行的 huge 排到 5 KB 的小檔前面 ──
+        # ── 4. 指定行範圍：100 KB 的檔只讀 20 行，排在最後也不被切 ──
         mixed = [name(p) for p in small[:3]] + [{"path": name(huge), "start_line": 1, "end_line": 20}]
         got = run(code, ws, "0", {"files": mixed})
-        check(got["order"] and got["order"][0] == name(huge) and got["cut"] == [],
-              "行範圍：100 KB 的檔只讀 20 行，照估的量排第一、沒被切", f"order={got['order']} cut={got['cut']}")
-        whole = [name(huge)] + [name(p) for p in small[:3]]
-        got = run(code, ws, "0", {"files": whole})
-        check(got["order"] and got["order"][-1] == name(huge), "對照：同一個檔整份讀時排到最後", str(got["order"]))
+        check(got["order"] == [name(p) for p in small[:3]] + [name(huge)] and got["cut"] == [],
+              "行範圍：照原順序、沒被切", f"order={got['order']} cut={got['cut']}")
 
         # ── 5. 沒有任何有效路徑：照上游自己的錯誤訊息回 ──
         got = run(code, ws, "0", {"files": ["", {"path": "  "}]})

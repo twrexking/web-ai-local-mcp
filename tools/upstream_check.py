@@ -49,6 +49,10 @@ WATCHED = (
     ("server.py", "_get_file_outline_sync"),
     ("server.py", "_read_file_body"),
     ("server.py", "_batch_read_files_sync"),
+    ("server.py", "_batch_search_files_sync"),   # search_files(queries=)：fork 在清單層先擋範圍外的資料夾
+    ("server.py", "_search_and_read_sync"),      # search_files(mode='symbols')
+    ("server.py", "_search_files_only_body"),    # search_files(mode='files')：工具裡的閉包直接呼叫它
+    ("server.py", "session_handoff"),            # read_handoff(load/list)：交接資料夾不在可讀範圍就不讀、不建目錄
     ("server.py", "_find_project_root_for_rules"),
     ("server.py", "_build_rule_reminder_if_needed"),
     ("server.py", "health_check"),
@@ -66,7 +70,9 @@ WATCHED = (
 # fork_layer.py 直接讀的上游模組層級名稱（不是函式）：(檔名, 名稱)。沒了的話對應的功能會退回或拒絕啟動。
 WATCHED_NAMES = (
     ("server.py", "_START_SCRIPT"),              # 熱重啟要 exec 的那支；沒有它熱重啟接不上（回「請重跑 start.sh」）
-    ("server.py", "_MAX_BATCH_READ_FILES"),      # batch_read_files 一次幾個
+    ("server.py", "_MAX_BATCH_READ_FILES"),      # read_file(files=) 一次幾個
+    ("server.py", "_MAX_BATCH_SEARCH_QUERIES"),  # search_files(queries=) 一次幾組
+    ("interactive_handoff.py", "STATE_DIR"),     # read_handoff(load/list) 讀的資料夾
     ("server.py", "_RESTART_LOCK"),              # 重啟沒成功時要把「正在重啟」的旗標放掉
     ("server.py", "_RESTART_PENDING"),
 )

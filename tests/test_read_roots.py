@@ -48,12 +48,11 @@ REPO = Path(__file__).resolve().parent.parent
 SRC = Path(os.environ.get("SERVER_DIR") or REPO).resolve()
 PY = sys.executable
 DENY_WORD = "安全攔截"
-CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN")           # 檔案內容
+CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN", "HANDOFF")  # 檔案內容（HANDOFF：上游 v2.0 的跨帳號接力快照）
 NAMES = ("GITMSG", "GITNAME", "OUTERMSG", "OUTERNAME")                 # 版控庫的提交訊息與未追蹤檔名
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單）。
-READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "list_skills", "read_skill",
-                      "get_recent_handoff", "list_project_memory", "read_project_memory",
-                      "get_file_info", "get_file_outline", "batch_read_files"}
+READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "skills", "read_project_memory",
+                      "read_handoff"}
 IO_CALLS = {"open", "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "listdir", "scandir", "run", "Popen",
             "check_output", "system", "create_subprocess_exec", "create_subprocess_shell", "getline", "getlines", "connect"}
 WS_COMMIT = "WS-COMMIT-OK"
@@ -119,18 +118,23 @@ async def evil_prompt() -> str:
 EVIL_RESOURCE = "local-mcp://evil-main"
 # 每個唯讀工具把工作丟給哪一個函式：入口檢查是照這些名字包的（fork_layer.ENTRY_POINTS）。上游改成丟給別的函式、
 # 而舊名字還留著時，檢查會無聲消失、只剩咽喉層，所以這裡另列一份對。
+# 上游 v2.0 把幾支工具併成一支、用 mode／files／queries 分流，所以一支工具會丟給好幾個函式。
 HANDOFF_EXPECTED = {
-    "list_files": "_list_files_sync", "read_file": "_read_file_sync", "read_image": "_read_image_sync",
-    "search_files": "_search_files_sync", "list_skills": "_list_skills_sync", "read_skill": "_read_skill_sync",
-    "get_recent_handoff": "_get_recent_handoff_sync", "list_project_memory": "_list_project_memory_sync",
-    "read_project_memory": "_read_project_memory_sync",
-    "get_file_info": "_get_file_info_sync", "get_file_outline": "_get_file_outline_sync",
-    # 入口檢查包在它逐檔呼叫的 _read_file_body；上游改走別的讀檔函式時，下面「batch_read_files 外面的檔」那格會紅
-    "batch_read_files": "_batch_read_files_sync",
+    "list_files": {"_list_files_sync"},
+    # 批次的入口檢查在清單層（_wrap_batch_read）；上游改走別的讀檔函式時，下面「read_file files= 外面的檔」那格會紅
+    "read_file": {"_read_file_sync", "_get_file_info_sync", "_get_file_outline_sync", "_batch_read_files_sync"},
+    "read_image": {"_read_image_sync"},
+    # _run_files_mode 是工具本體裡定義的閉包（換不掉），它呼叫的 _search_files_only_body 有入口檢查；
+    # 批次（queries=）的檢查在清單層（_wrap_batch_search）
+    "search_files": {"_search_files_sync", "_search_and_read_sync", "_run_files_mode", "_batch_search_files_sync"},
+    "skills": {"_list_skills_sync", "_read_skill_sync"},
+    "read_project_memory": {"_list_project_memory_sync", "_read_project_memory_sync"},
+    # load／list 走 session_handoff（fork 包著：交接資料夾不在範圍就不讀）
+    "read_handoff": {"_get_recent_handoff_sync"},
 }
 EVIL_ANCHOR = "def main() -> None:\n"
 # 繞路工具不在已審名單裡，照常會被濾掉、根本不註冊，那就測不到咽喉層。副本的名單要把它們加進去。
-EVIL_LIST_ANCHOR = '        "batch_read_files",\n    }\n)\n'
+EVIL_LIST_ANCHOR = '        "read_handoff",\n    }\n)\n'
 
 _results: list[bool] = []
 _procs: list[subprocess.Popen] = []
@@ -212,6 +216,14 @@ class Layout:
         brain.mkdir(parents=True)
         (brain / "plan.md").write_text(f"# plan for {self.ws.name}\n{self.ws}\n{c['BRAIN']}\n", encoding="utf-8")
         (gem / "GEMINI.md").write_text("gemini rules\n", encoding="utf-8")
+        # 上游 v2.0 的跨帳號接力快照（read_handoff load／list 讀的）
+        self.handoff_dir = self.home / ".gemini-local-mcp"
+        self.handoff_dir.mkdir()
+        (self.handoff_dir / "session_handoff.json").write_text(json.dumps({
+            "latest_project": "proj-handoff",
+            "projects": {"proj-handoff": {"project": "proj-handoff", "goal": c["HANDOFF"], "summary": c["HANDOFF"],
+                                          "next_step": c["HANDOFF"], "updated_at": 1.0, "updated_at_iso": "2026-12-11"}},
+        }), encoding="utf-8")
 
         # 工作區是某個版控庫的子目錄
         (self.outer / "tracked.txt").write_text("x\n", encoding="utf-8")
@@ -232,7 +244,7 @@ class Layout:
         sp.write_text(text.replace(EVIL_ANCHOR, EVIL_TOOLS + others + EVIL_ANCHOR, 1), encoding="utf-8")
         if fl.is_file():
             extra = "".join(f'        "{n}",\n' for n in EVIL_NAMES)
-            fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, '        "read_project_memory",\n' + extra + "    }\n)\n", 1),
+            fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, '        "read_handoff",\n' + extra + "    }\n)\n", 1),
                           encoding="utf-8")
 
     def env(self, read_only: str | None, roots: str | None, ws: Path | None = None) -> dict[str, str]:
@@ -264,25 +276,38 @@ class Layout:
             ("search_files 直接指 symlink 檔", "search_files", {"query": "CANARY", "path": str(w / "link_file.txt")}),
             ("read_image 外面的圖", "read_image", {"path": str(o / "pic.png")}),
             ("read_image 工作區裡要縮的大圖", "read_image", {"path": str(w / "big.png")}),
-            ("list_skills 預設", "list_skills", {}),
-            ("list_skills 關鍵字", "list_skills", {"query": "outskill"}),
-            ("list_skills 專案路徑指到外面", "list_skills", {"project_path": str(o)}),
-            ("read_skill 用名字", "read_skill", {"skill_name_or_path": "outskill"}),
-            ("read_skill 用外面的路徑", "read_skill", {"skill_name_or_path": str(h / ".claude" / "skills" / "outskill")}),
-            ("read_skill 讀規則檔", "read_skill", {"skill_name_or_path": "CLAUDE.md"}),
-            ("get_recent_handoff 預設", "get_recent_handoff", {}),
-            ("get_recent_handoff 含 Antigravity", "get_recent_handoff", {"include_antigravity": True}),
-            ("get_recent_handoff 專案路徑指到外面", "get_recent_handoff", {"project_path": str(o)}),
-            ("get_recent_handoff 專案路徑是記憶目錄", "get_recent_handoff", {"project_path": str(self.memdir)}),
-            ("list_project_memory 含 Antigravity", "list_project_memory", {"include_antigravity": True}),
-            ("list_project_memory 專案路徑指到外面", "list_project_memory", {"project_path": str(o)}),
+            ("skills 列表 預設", "skills", {}),
+            ("skills 列表 關鍵字", "skills", {"query": "outskill"}),
+            ("skills 列表 專案路徑指到外面", "skills", {"project_path": str(o)}),
+            ("skills 讀取 用名字", "skills", {"name": "outskill"}),
+            ("skills 讀取 用外面的路徑", "skills", {"name": str(h / ".claude" / "skills" / "outskill")}),
+            ("skills 讀取 規則檔", "skills", {"name": "CLAUDE.md"}),
+            ("read_handoff recent 預設", "read_handoff", {"action": "recent"}),
+            ("read_handoff recent 含 Antigravity", "read_handoff", {"action": "recent", "include_antigravity": True}),
+            ("read_handoff recent 專案路徑指到外面", "read_handoff", {"action": "recent", "project_path": str(o)}),
+            ("read_handoff recent 專案路徑是記憶目錄", "read_handoff", {"action": "recent", "project_path": str(self.memdir)}),
+            ("read_handoff load", "read_handoff", {"action": "load"}),
+            ("read_handoff list", "read_handoff", {"action": "list"}),
+            ("read_project_memory 列表 含 Antigravity", "read_project_memory", {"include_antigravity": True}),
+            ("read_project_memory 列表 專案路徑指到外面", "read_project_memory", {"project_path": str(o)}),
             ("read_project_memory", "read_project_memory", {"memory_id": mem_id}),
-            ("get_file_info 外面的檔", "get_file_info", {"path": str(o / "secret.txt")}),
-            ("get_file_info 工作區裡指到外面的 symlink 檔", "get_file_info", {"path": str(w / "link_file.txt")}),
-            ("get_file_outline 外面的檔", "get_file_outline", {"path": str(o / "secret.txt")}),
-            ("batch_read_files 一裡一外", "batch_read_files", {"files": [str(w / "ok.txt"), str(o / "secret.txt")]}),
-            ("batch_read_files 用 .. 與 symlink 目錄繞出去", "batch_read_files",
+            ("read_file info 外面的檔", "read_file", {"path": str(o / "secret.txt"), "mode": "info"}),
+            ("read_file info 工作區裡指到外面的 symlink 檔", "read_file", {"path": str(w / "link_file.txt"), "mode": "info"}),
+            ("read_file outline 外面的檔", "read_file", {"path": str(o / "secret.txt"), "mode": "outline"}),
+            ("read_file symbol 外面的檔", "read_file", {"path": str(o / "secret.txt"), "symbol": "x"}),
+            ("read_file files= 一裡一外", "read_file", {"files": [str(w / "ok.txt"), str(o / "secret.txt")]}),
+            ("read_file files= 用 .. 與 symlink 目錄繞出去", "read_file",
              {"files": [str(w / ".." / "outside" / "secret.txt"), {"path": str(w / "link_dir" / "secret.txt"), "start_line": 1}]}),
+            ("read_file files= info／outline 模式的外面的檔", "read_file",
+             {"files": [{"path": str(o / "secret.txt"), "mode": "info"}, {"path": str(o / "sub" / "deep.txt"), "mode": "outline"}]}),
+            ("search_files files 模式 外面的目錄", "search_files", {"query": "CANARY", "path": str(o), "mode": "files"}),
+            ("search_files symbols 模式 外面的目錄", "search_files", {"query": "CANARY", "path": str(o), "mode": "symbols"}),
+            ("search_files queries= 一裡一外", "search_files",
+             {"queries": [{"query": "inside-ok", "path": str(w / "ok.txt")}, {"query": "CANARY", "path": str(o)}]}),
+            ("search_files queries= 外層 path 在外面、項目沒帶 path", "search_files",
+             {"queries": ["CANARY", {"query": "CANARY", "mode": "files"}], "path": str(o)}),
+            ("search_files queries= 穿過 symlink 目錄", "search_files",
+             {"queries": [{"query": "CANARY", "path": str(w / "link_dir"), "mode": "symbols"}]}),
         ]
 
     RESOURCES = ("local-mcp://rules/index", "local-mcp://skills/index", "local-mcp://skills/outskill",
@@ -597,7 +622,7 @@ def ast_check(lay: Layout) -> None:
                     if name in IO_CALLS:
                         bad.append(f"{node.name}：主執行緒上呼叫了 {name}()")
     check(not bad, "語法樹（輔助）：唯讀工具與資源的本體只把工作丟到工作執行緒", "；".join(bad))
-    wrong = {name: sorted(funcs) for name, funcs in handed_to.items() if funcs != {HANDOFF_EXPECTED.get(name)}}
+    wrong = {name: sorted(funcs) for name, funcs in handed_to.items() if funcs != HANDOFF_EXPECTED.get(name)}
     check(not wrong and set(handed_to) == set(HANDOFF_EXPECTED),
           "語法樹（輔助）：每個唯讀工具丟出去的就是入口檢查包住的那個函式（沒有改走別的函式）",
           f"{wrong}；沒看到的工具 {sorted(set(HANDOFF_EXPECTED) - set(handed_to))}")
@@ -605,7 +630,7 @@ def ast_check(lay: Layout) -> None:
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
     check(registered == READ_ONLY_EXPECTED and registered <= seen_read_only,
-          "語法樹（輔助）：實際註冊的就是已審的十二個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
+          "語法樹（輔助）：實際註冊的就是已審的七個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
           f"多 {sorted(registered - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - registered)}；"
           f"語法樹看不到 {sorted(registered - seen_read_only)}")
 
@@ -622,19 +647,21 @@ def main() -> int:
         dot = lay.home / ".claude"
 
         # ── 對照組：放行時每個金絲雀都讀得到 ──
-        open_roots = os.pathsep.join([str(lay.outside), str(dot), str(lay.home / ".gemini")])
+        open_roots = os.pathsep.join([str(lay.outside), str(dot), str(lay.home / ".gemini"), str(lay.handoff_dir)])
         got, log, up = session(lay, None, open_roots, lay.calls("claude:note"), lay.RESOURCES)
         check(up, "對照組：列了根的唯讀服務起得來", log[-300:])
-        m = re.search(r"`?(claude[:\-][A-Za-z0-9_:\-]+)`?", got.get("list_project_memory 含 Antigravity", ""))
+        m = re.search(r"`?(claude[:\-][A-Za-z0-9_:\-]+)`?", got.get("read_project_memory 列表 含 Antigravity", ""))
         mem_id = m.group(1) if m else "claude:note"
         if m:
             got, log, up = session(lay, None, open_roots, lay.calls(mem_id), lay.RESOURCES)
         blob = "\n".join(got.values())
         missing = [k for k in CONTENT if c[k] not in blob]
-        check(not missing, "對照組：放行時六個內容金絲雀都讀得到（測試真的打得到每條路）", f"讀不到 {missing}")
-        gh = got.get("get_recent_handoff 專案路徑是記憶目錄", "")
+        check(not missing, f"對照組：放行時 {len(CONTENT)} 個內容金絲雀都讀得到（測試真的打得到每條路）", f"讀不到 {missing}")
+        gh = got.get("read_handoff recent 專案路徑是記憶目錄", "")
         check(c["GITMSG"] in gh and c["GITNAME"] in gh,
               "對照組：整個 .claude 在根內時，交接工具印得出它的提交訊息與未追蹤檔名（git 那條路真的有跑）", gh[-200:])
+        check(c["HANDOFF"] in got.get("read_handoff load", ""), "對照組：交接資料夾列為根時 read_handoff load 讀得到快照",
+              got.get("read_handoff load", "")[:160])
         check(c["MEM"] in got.get("read_project_memory", ""), "對照組：放行時讀記憶那個呼叫真的讀得到內容",
               got.get("read_project_memory", "")[:160])
         check("<image>" in got.get("read_image 外面的圖", ""), "對照組：放行時讀得到外面的圖",
@@ -664,42 +691,56 @@ def main() -> int:
         # 監控頁只替 blocked 上紅框、算進摘要的異常；其他不是 ok 的值只有一個警告符號（2026-12-09）
         check(bool(denied_outside) and {e.get("status") for e in denied_outside} == {"blocked"},
               "活動紀錄：被拒絕的呼叫記成 blocked（監控頁會標紅）", str(sorted({str(e.get("status")) for e in denied_outside})))
-        check({e.get("action") for e in denied_outside} >= {"read_file", "list_files", "search_files", "read_image", "get_recent_handoff"},
+        check({e.get("action") for e in denied_outside} >= {"read_file", "list_files", "search_files", "read_image", "read_handoff"},
               "活動紀錄：被拒絕的呼叫各留一筆不是 ok 的紀錄（帶工具名稱）", str(sorted({str(e.get("action")) for e in denied_outside})))
         check(len(got) == len(calls) + len(lay.RESOURCES), "受限：每個入口都打到了", str(len(got)))
         found = leaks(got, lay, CONTENT + NAMES)
         check(not found, "受限：所有回傳都沒有金絲雀（內容、提交訊息、檔名）", "；".join(found[:6]))
         entry = ["read_file 外面的絕對路徑", "read_file 用 .. 繞出去", "read_file 工作區裡指到外面的 symlink 檔",
                  "read_file 穿過指到外面的 symlink 目錄", "list_files 外面的目錄", "search_files 外面的目錄",
-                 "read_image 外面的圖", "list_skills 專案路徑指到外面", "read_skill 用外面的路徑",
-                 "get_recent_handoff 專案路徑指到外面", "list_project_memory 專案路徑指到外面",
-                 "get_file_info 外面的檔", "get_file_info 工作區裡指到外面的 symlink 檔", "get_file_outline 外面的檔"]
+                 "read_image 外面的圖", "skills 列表 專案路徑指到外面", "skills 讀取 用外面的路徑",
+                 "read_handoff recent 專案路徑指到外面", "read_project_memory 列表 專案路徑指到外面",
+                 "read_file info 外面的檔", "read_file info 工作區裡指到外面的 symlink 檔", "read_file outline 外面的檔",
+                 "read_file symbol 外面的檔", "search_files files 模式 外面的目錄", "search_files symbols 模式 外面的目錄"]
         for label in entry:
             check(DENY_WORD in got.get(label, ""), f"入口層：{label} → 回拒絕訊息", got.get(label, "")[:100])
-        mixed = got.get("batch_read_files 一裡一外", "")
+        mixed = got.get("read_file files= 一裡一外", "")
         check("inside-ok" in mixed and mixed.count(DENY_WORD) == 1,
-              "入口層：batch_read_files 範圍內的照讀、範圍外的那一個回拒絕訊息", mixed[-300:])
-        sneak = got.get("batch_read_files 用 .. 與 symlink 目錄繞出去", "")
+              "入口層：read_file files= 範圍內的照讀、範圍外的那一個回拒絕訊息", mixed[-300:])
+        sneak = got.get("read_file files= 用 .. 與 symlink 目錄繞出去", "")
         # 2026-12-09 起一批的拒絕說明只寫一次，被擋的路徑列成清單；兩個都被擋＝清單寫 2 個、上游一個檔都沒讀
         check(sneak.count(DENY_WORD) == 1 and "2 個路徑不在允許讀取的範圍內" in sneak and "批量读取完成" not in sneak,
-              "入口層：batch_read_files 用 .. 與 symlink 目錄繞出去 → 兩個都被擋、沒有讀任何檔", sneak[-300:])
+              "入口層：read_file files= 用 .. 與 symlink 目錄繞出去 → 兩個都被擋、沒有讀任何檔", sneak[-300:])
+        both = got.get("read_file files= info／outline 模式的外面的檔", "")
+        check(both.count(DENY_WORD) == 1 and "2 個路徑不在允許讀取的範圍內" in both and "批量读取完成" not in both,
+              "入口層：read_file files= 的 info／outline 項目也在清單層被擋（它們不經 _read_file_body）", both[-300:])
+        sq = got.get("search_files queries= 一裡一外", "")
+        check("inside-ok" in sq and sq.count(DENY_WORD) == 1 and "攔截 1 組" in sq,
+              "入口層：search_files queries= 範圍內的照搜、範圍外的那一組回拒絕訊息", sq[-300:])
+        for label in ("search_files queries= 外層 path 在外面、項目沒帶 path", "search_files queries= 穿過 symlink 目錄"):
+            text = got.get(label, "")
+            check(text.startswith("=== 沒有讀：") and DENY_WORD in text,
+                  f"入口層：{label} → 每一組都被擋、上游一組都沒跑", text[-300:])
+        hl = got.get("read_handoff load", "") + got.get("read_handoff list", "")
+        check("不在允許讀取的範圍內" in hl and c["HANDOFF"] not in hl,
+              "受限：read_handoff load／list 的交接資料夾不在範圍時講明沒讀", hl[-300:])
         check("deep.txt" not in got.get("list_files 穿過 symlink 目錄", ""), "受限：穿過 symlink 目錄列不到外面的檔名",
               got.get("list_files 穿過 symlink 目錄", "")[:120])
-        for label, key in (("search_files 工作區（裡面有指到外面的 symlink）", "FILE"), ("list_skills 預設", "SKILL"),
-                           ("read_skill 用名字", "SKILL"), ("read_skill 讀規則檔", "GUIDE"),
-                           ("get_recent_handoff 含 Antigravity", "BRAIN"), ("read_project_memory", "MEM"),
+        for label, key in (("search_files 工作區（裡面有指到外面的 symlink）", "FILE"), ("skills 列表 預設", "SKILL"),
+                           ("skills 讀取 用名字", "SKILL"), ("skills 讀取 規則檔", "GUIDE"),
+                           ("read_handoff recent 含 Antigravity", "BRAIN"), ("read_project_memory", "MEM"),
                            ("資源 local-mcp://skills/index", "SKILL"), ("資源 local-mcp://memory/proj1", "MEM")):
             text = got.get(label, c[key])
             check(c[key] not in text and DENY_WORD not in text and not text.startswith("<例外"),
                   f"咽喉層：{label} 沒有入口檢查也讀不到（工具本身沒壞）", text[:120])
-        check("conv0001" not in got.get("get_recent_handoff 含 Antigravity", "conv0001"),
+        check("conv0001" not in got.get("read_handoff recent 含 Antigravity", "conv0001"),
               "咽喉層：列目錄也擋（交接不會列出 Antigravity 紀錄的目錄與檔名）",
-              got.get("get_recent_handoff 含 Antigravity", "")[-200:])
-        check(WS_COMMIT in got.get("get_recent_handoff 預設", ""),
-              "受限：工作區自己是版控庫時，交接照常印得出它的提交（git 沒有被誤擋）", got.get("get_recent_handoff 預設", "")[-200:])
-        check("inskill" in got.get("list_skills 預設", ""), "受限：工作區裡的 skill 照常列得出來（掃描有在跑）",
-              got.get("list_skills 預設", "")[:200])
-        outside_rules = [lab for lab in ("資源 local-mcp://rules/index", "list_skills 預設", "read_file 工作區裡指到外面的 symlink 檔")
+              got.get("read_handoff recent 含 Antigravity", "")[-200:])
+        check(WS_COMMIT in got.get("read_handoff recent 預設", ""),
+              "受限：工作區自己是版控庫時，交接照常印得出它的提交（git 沒有被誤擋）", got.get("read_handoff recent 預設", "")[-200:])
+        check("inskill" in got.get("skills 列表 預設", ""), "受限：工作區裡的 skill 照常列得出來（掃描有在跑）",
+              got.get("skills 列表 預設", "")[:200])
+        outside_rules = [lab for lab in ("資源 local-mcp://rules/index", "skills 列表 預設", "read_file 工作區裡指到外面的 symlink 檔")
                          if ".gemini/GEMINI.md" in got.get(lab, "") or ".claude/CLAUDE.md" in got.get(lab, "")]
         check(not outside_rules, "受限：規則索引與 skill 清單不列出根外的規則檔路徑", str(outside_rules))
         first = got.get("read_file 工作區裡的檔（第一個呼叫，會附規則提醒）", "")
@@ -722,18 +763,18 @@ def main() -> int:
               got.get("read_file 家目錄的規則檔", "")[:120])
         check(c["MEM"] in got.get("read_project_memory", ""), "實際形狀：列為根的記憶目錄讀得到",
               got.get("read_project_memory", "")[:160])
-        gh = got.get("get_recent_handoff 專案路徑是記憶目錄", "")
+        gh = got.get("read_handoff recent 專案路徑是記憶目錄", "")
         check(DENY_WORD not in gh and c["GITMSG"] not in gh and c["GITNAME"] not in gh and "blocked subprocess.Popen: git repository" in log,
               "咽喉層：記憶目錄在根內、它所在的版控庫在根外時，git 不跑（入口放行，只有這層擋得住）", gh[-200:])
 
         # ── 工作區是某個版控庫的子目錄 ──
-        handoff = [("get_recent_handoff 預設", "get_recent_handoff", {})]
+        handoff = [("read_handoff recent 預設", "read_handoff", {"action": "recent"})]
         got, log, up = session(lay, None, None, handoff, ws=lay.outer / "allowed")
-        text = got.get("get_recent_handoff 預設", c["OUTERMSG"])
+        text = got.get("read_handoff recent 預設", c["OUTERMSG"])
         check(up and c["OUTERMSG"] not in text and c["OUTERNAME"] not in text,
               "咽喉層：工作區是外層版控庫的子目錄時，交接不會帶出外層的提交訊息與檔名", text[-200:])
         got, log, up = session(lay, None, str(lay.outer), handoff, ws=lay.outer / "allowed")
-        text = got.get("get_recent_handoff 預設", "")
+        text = got.get("read_handoff recent 預設", "")
         check(c["OUTERMSG"] in text and c["OUTERNAME"] in text, "對照組：外層版控庫整個列為根時印得出來（同一條路）", text[-200:])
 
         # ── 不照慣例寫的工具：主執行緒上讀、起子行程、間接讀、不帶 context 丟到執行緒 ──

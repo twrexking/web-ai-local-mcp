@@ -76,37 +76,39 @@ READ_GUARD_ACTIVE = READ_ONLY and READ_ROOTS is not None
 READ_ONLY_TOOLS = frozenset(
     {
         "list_files",
+        # upstream v2.0 (reviewed 2026-12-11) folded get_file_info / get_file_outline / batch_read_files into
+        # read_file(mode=, files=): single reads go through _read_file_sync / _get_file_info_sync /
+        # _get_file_outline_sync, a batch through _batch_read_files_sync (filtered as a list, see _wrap_batch_read)
         "read_file",
         "read_image",
+        # v2.0 folded batch_search_files in (queries=) and added mode='files' / 'symbols': every path is checked,
+        # see _wrap_batch_search and ENTRY_POINTS
         "search_files",
-        "list_skills",
-        "read_skill",
-        "get_recent_handoff",
-        "list_project_memory",
+        # v2.0: list_skills + read_skill -> skills(name=); same two functions underneath
+        "skills",
+        # v2.0: list_project_memory folded in (no memory_id); same two functions underneath
         "read_project_memory",
-        # upstream v1.11–v1.12 (reviewed 2026-12-09): each reads only the file(s) it is given; the entry check
-        # covers _get_file_info_sync, _get_file_outline_sync and, per file, _read_file_body (batch_read_files)
-        "get_file_info",
-        "get_file_outline",
-        "batch_read_files",
+        # v2.0: get_recent_handoff -> read_handoff(action='recent'). 'load' / 'list' read the saved snapshots
+        # under ~/.gemini-local-mcp, which read_guard refuses unless that folder is a read root
+        "read_handoff",
     }
 )
 # Annotated read-only upstream, read here, and left out on purpose. Listing a name here only silences the
 # "new tool, not reviewed yet" line at startup; it never registers anything.
 READ_ONLY_EXCLUDED = frozenset(
     {
-        # nothing can start a background job in read-only mode, so there is never one to query
-        "get_background_job",
-        "list_background_jobs",
+        # nothing can start a background job in read-only mode, so there is never one to wait for
+        # (v2.0 renamed get_background_job / list_background_jobs to this)
+        "wait_background_job",
         # upstream v1.7.x: annotated read-only, but it creates a directory, deletes old screenshots, runs
         # `xcrun simctl` and writes a PNG (read_guard would refuse the xcrun call anyway)
         "capture_simulator",
-        # upstream v1.12.0: annotated read-only, but it sends prompts and files to a second Gemini account
-        # using that account's Chrome cookies, and starts node / Chrome (read_guard would refuse both anyway)
-        "run_local_subagents",
-        # upstream v1.11: calls _search_files_body directly (no entry check), and its 4 threads made 8 queries
-        # slower than running them one after another (2026-12-09: 2.6 s vs 1.0 s on 12 MB, see FORK-NOTES)
-        "batch_search_files",
+        # upstream v2.0: renders a URL in headless Chrome started through node (read_guard refuses the spawn),
+        # and fetching URLs on request is not reading local files
+        "capture_web_page",
+        # upstream v1.12 run_local_subagents, renamed in v1.15: sends prompts and files to another AI account
+        # (AI Studio Web / a second Gemini account) and starts node / Chrome
+        "ask_local_ai",
         # upstream v1.11: runs git rev-parse / status --short / log -n 3, which read_guard refuses, so its Git
         # section would always be empty; the rest is list_files + rule files + memory titles
         "inspect_project",
@@ -134,10 +136,36 @@ if READ_ONLY and os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
 # it. It sits behind upstream's is_local_only_request(); in read-only mode it is switched off as well, so that
 # check is not the only thing between the tunnel and a write. Its snapshots only come from write_file /
 # edit_file, which do not exist in read-only mode, so nothing is lost.
+#
+# Upstream v2.0 routes switched off in read-only mode as well (reviewed 2026-12-11):
+#   - /activity/checkpoints/rollback writes files back, like /activity/rollback;
+#   - /activity/watcher/* start / log in / trigger a headless Chrome that runs with the user's Google cookies
+#     (register / trigger also accept requests whose Origin is https://gemini.google.com);
+#   - /m/{token} and /activity/mobile-access(/rotate) open a read-only view of /activity through the tunnel to
+#     whoever holds the phone token, without the MCP secret. The activity log carries paths and snippets of what
+#     was read, so in read-only mode it stays on this Mac. Without /m/ no viewer cookie is ever issued, which also
+#     keeps /activity/artifact-preview and /activity/events local.
+# Left on: /activity/checkpoints/diff, /activity/steering-note, /activity/sandbox/toggle, /activity/artifact-preview
+# (local only, nothing written that a remote caller can use).
+_ROLLBACK_REFUSAL = "唯讀模式不支援撤銷改動（這個模式本來就沒有寫入工具）。"
+_REFUSED_ROUTES: dict[str, str] = {
+    "/activity/rollback": _ROLLBACK_REFUSAL,
+    "/activity/checkpoints/rollback": _ROLLBACK_REFUSAL,
+    "/activity/watcher/toggle": "唯讀模式不啟用背景自動續跑（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/activity/watcher/login": "唯讀模式不啟用背景自動續跑（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/activity/watcher/register": "唯讀模式不啟用背景自動續跑（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/activity/watcher/trigger": "唯讀模式不啟用背景自動續跑（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/m/{token}": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
+    "/activity/mobile-access": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
+    "/activity/mobile-access/rotate": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
+}
+
+
 def route_refusal(path: str) -> tuple[int, dict[str, Any]] | None:
-    if path == "/activity/rollback" and READ_ONLY:
-        return 403, {"ok": False, "error": "read_only", "message": "唯讀模式不支援撤銷改動（這個模式本來就沒有寫入工具）。"}
-    return None
+    message = _REFUSED_ROUTES.get(path) if READ_ONLY else None
+    if message is None:
+        return None
+    return 403, {"ok": False, "error": "read_only", "message": message}
 
 
 # ── Hot restart that re-reads .env ──────────────────────────────────────────────────────────────────────────
@@ -498,12 +526,13 @@ def read_only_instructions() -> str:
         "commands or save memory. "
         f"The default workspace is {DEFAULT_WORKSPACE}. "
         "Before starting a task, check project guides (AGENTS.md / CLAUDE.md / GEMINI.md), call "
-        "`list_skills(query=\"<keyword>\")` on demand for relevant skills, and call "
-        "`list_project_memory(project_path, query=\"<keyword>\")` on demand to check accumulated "
+        "`skills(query=\"<keyword>\")` on demand for relevant skills, and call "
+        "`read_project_memory(project_path=..., query=\"<keyword>\")` on demand to check accumulated "
         "cross-session/cross-agent pitfalls and decisions—never dump all skills or memories into context. "
-        "To read several files you already know, use `batch_read_files` (up to 6 files or line ranges in one "
-        "call) instead of one `read_file` per turn; for a large code file, call `get_file_outline` first and "
-        "read only the line ranges you need. "
+        "To read several files you already know, use `read_file(files=[...])` (up to 6 files or line ranges in "
+        "one call) instead of one `read_file` per turn; for a large code file, call `read_file(path, "
+        "mode=\"outline\")` first and read only the line ranges you need. For several searches use "
+        "`search_files(queries=[...])`. "
         "Never state that you changed anything on the user's machine. Deliver plans, reviews and proposed "
         "edits as text, written so the user can hand them to a local agent to carry out. "
         "If a path is refused as outside the allowed range, do not retry with another path or another tool: "
@@ -693,6 +722,7 @@ def guarded(base: type) -> type:
         # call them by name), so this is the one place that marks "serving a remote request" for read_guard.
         # It covers file work a tool does on the main thread as well as on worker threads.
         async def call_tool(self, *args: Any, **kwargs: Any) -> Any:
+            _refuse_if_not_checked()
             if READ_ONLY:
                 # The list is checked again at call time: the startup self-check runs once, and a tool put
                 # into the tool manager after that would otherwise be callable (2026-12-08 review).
@@ -703,10 +733,12 @@ def guarded(base: type) -> type:
                 return await super().call_tool(*args, **kwargs)
 
         async def read_resource(self, *args: Any, **kwargs: Any) -> Any:
+            _refuse_if_not_checked()
             with read_guard.request_scope():
                 return await super().read_resource(*args, **kwargs)
 
         async def get_prompt(self, *args: Any, **kwargs: Any) -> Any:
+            _refuse_if_not_checked()
             with read_guard.request_scope():
                 return await super().get_prompt(*args, **kwargs)
 
@@ -794,9 +826,21 @@ def guarded(base: type) -> type:
 
             return decorator
 
+        # before_serving() must run before anything is served, whichever way server.py starts. Upstream up to
+        # v1.17 called mcp.run(); v2.0 builds mcp.streamable_http_app() and hands it to uvicorn itself, and the
+        # merge kept serving with no throat guard and no self-check until this was hooked here too (2026-12-11).
+        # run() reaches streamable_http_app()/sse_app() as well; _ensure_before_serving() runs it once.
         def run(self, *args: Any, **kwargs: Any) -> Any:
-            before_serving(self)
+            _ensure_before_serving(self)
             return super().run(*args, **kwargs)
+
+        def streamable_http_app(self, *args: Any, **kwargs: Any) -> Any:
+            _ensure_before_serving(self)
+            return super().streamable_http_app(*args, **kwargs)
+
+        def sse_app(self, *args: Any, **kwargs: Any) -> Any:
+            _ensure_before_serving(self)
+            return super().sse_app(*args, **kwargs)
 
     GuardedServer.__name__ = base.__name__
     GuardedServer.__qualname__ = base.__qualname__
@@ -834,8 +878,31 @@ def _say(text: str) -> None:
     print(f"[web-ai-local-mcp] {text}", flush=True)
 
 
+_before_serving_started = False
+_before_serving_done = False   # set at the very end of before_serving(): checks passed, read_guard installed
+
+
+def _ensure_before_serving(server: Any) -> None:
+    global _before_serving_started
+    if _before_serving_started:
+        return
+    _before_serving_started = True
+    before_serving(server)
+
+
+def _refuse_if_not_checked() -> None:
+    """Second layer for the start-up hook: in read-only mode nothing is served until before_serving() has run to
+    the end. If upstream starts the server some new way that none of the hooks above sees, every call is refused
+    (and the tests' "read_file works" check goes red) instead of being served without read_guard."""
+    if READ_ONLY and not _before_serving_done:
+        raise ValueError(
+            "Read-only mode: the start-up checks did not run (fork_layer.before_serving), so nothing is served. "
+            "server.py starts the server in a way fork_layer.guarded() does not hook; see docs/FORK-NOTES.md."
+        )
+
+
 def before_serving(server: Any) -> None:
-    global _secret_at_start, _registered_tools
+    global _secret_at_start, _registered_tools, _before_serving_done
     _secret_at_start = _file_fingerprint(SECRET_FILE)  # main() has created it by now
     try:
         _registered_tools = sorted(tool.name for tool in asyncio.run(server.list_tools()))
@@ -895,6 +962,7 @@ def before_serving(server: Any) -> None:
             )
         except Exception:
             pass
+    _before_serving_done = True
 
 
 # ── Hook B ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -904,17 +972,29 @@ ENTRY_POINTS: tuple[tuple[str, str, str, bool], ...] = (
     ("_read_file_sync", "read_file", "path", False),
     ("_read_image_sync", "read_image", "path", True),
     ("_search_files_sync", "search_files", "path", False),
-    ("_list_skills_sync", "list_skills", "project_path", False),
-    ("_read_skill_sync", "read_skill", "project_path", False),
-    ("_get_recent_handoff_sync", "get_recent_handoff", "project_path", False),
-    ("_list_project_memory_sync", "list_project_memory", "project_path", False),
+    # the activity name is the tool the model called (upstream v2.0 merged several tools into one)
+    ("_list_skills_sync", "skills", "project_path", False),
+    ("_read_skill_sync", "skills", "project_path", False),
+    ("_get_recent_handoff_sync", "read_handoff", "project_path", False),
+    ("_list_project_memory_sync", "read_project_memory", "project_path", False),
     ("_read_project_memory_sync", "read_project_memory", "project_path", False),
-    ("_get_file_info_sync", "get_file_info", "path", False),
-    ("_get_file_outline_sync", "get_file_outline", "path", False),
-    # batch_read_files reads each file through _read_file_body; checking there gives every refused file its own
-    # refusal inside the batch. read_file also passes through here, after its own check (a no-op second check).
-    ("_read_file_body", "batch_read_files", "target", False),
+    ("_get_file_info_sync", "read_file", "path", False),        # read_file(mode='info')
+    ("_get_file_outline_sync", "read_file", "path", False),     # read_file(mode='outline')
+    # A batch (read_file(files=)) reads each 'content' entry through _read_file_body; checking there gives every
+    # refused file its own refusal inside the batch. 'info' / 'outline' entries go through *_body functions that
+    # take an already resolved path; those are covered by the list filter in _wrap_batch_read. read_file also
+    # passes through here, after its own check (a no-op second check).
+    ("_read_file_body", "read_file", "target", False),
+    # search_files(mode='symbols'); also called per query from a batch
+    ("_search_and_read_sync", "search_files", "path", False),
+    # search_files(mode='files'): the tool calls this from a closure defined inside it, which cannot be replaced.
+    # A refusal here also drops the "ok" row that closure records right after (_SKIP_NEXT_ACTIVITY).
+    ("_search_files_only_body", "search_files", "target", False),
 )
+# Entry points whose caller records its own activity row right after them: on a refusal that row is skipped, the
+# refusal already left a "blocked" one.
+_SKIP_NEXT_ACTIVITY = {"_search_files_only_body"}
+_skip_next_activity: contextvars.ContextVar[bool] = contextvars.ContextVar("fork_skip_next_activity", default=False)
 # read_skill also accepts a path in place of a skill name.
 _SKILL_KEY_PARAM = "skill_name_or_path"
 # While a rule reminder is being built: real paths already listed. None = not building one (no filtering).
@@ -971,6 +1051,8 @@ def _wrap_entry(ns: dict[str, Any], name: str, action: str, param: str, as_image
             for target in targets:
                 denied = read_denied(target, action)
                 if denied:
+                    if name in _SKIP_NEXT_ACTIVITY:
+                        _skip_next_activity.set(True)
                     return [TextContent(type="text", text=denied)] if as_image else denied
         result = original(*args, **kwargs)
         if READ_ONLY and name == "_list_project_memory_sync":
@@ -984,32 +1066,6 @@ def _batch_item_path(item: Any) -> str:
     """The path one batch_read_files entry names, the way upstream reads it ("" = upstream skips the entry)."""
     raw = item if isinstance(item, str) else (item.get("path") if isinstance(item, dict) else None)
     return str(raw or "").strip()
-
-
-# Bytes per line used to estimate an entry that asks for a line range (start_line + end_line). A guess, not a
-# measurement: it only decides where the entry goes in the batch, and guessing high puts it later, where it
-# gets more budget, never less.
-_RANGE_LINE_BYTES = 200
-
-
-def _batch_size_key(ns: dict[str, Any], item: Any) -> int:
-    """Roughly how many bytes this entry will return: the file size, or for a line range an estimate capped at
-    the file size. A file that cannot be stat'ed sorts first (upstream's reply for it is a short error)."""
-    try:
-        size = os.stat(ns["_resolve_path"](_batch_item_path(item))).st_size
-    except (OSError, TypeError, ValueError):
-        return 0
-    if isinstance(item, dict):
-        start, end = item.get("start_line"), item.get("end_line")
-        if not isinstance(end, bool) and not isinstance(start, bool):
-            try:
-                first = int(start) if start is not None else 1
-                last = int(end) if end is not None else None
-            except (TypeError, ValueError):
-                return size
-            if last is not None and first >= 1 and last >= first:
-                return min(size, (last - first + 1) * _RANGE_LINE_BYTES)
-    return size
 
 
 _BLOCK_HEAD = re.compile(r"(?m)^=== \[\d+/\d+\] .* ===$")   # upstream's per-file header inside a batch reply
@@ -1052,7 +1108,7 @@ def _denied_note(paths: list[str]) -> str:
 
 
 def _wrap_batch_read(ns: dict[str, Any]) -> None:
-    """batch_read_files, before upstream sees the list:
+    """read_file(files=[...]) (batch_read_files before upstream v2.0), before upstream sees the list:
     1. keep the entries upstream would read (the first _MAX_BATCH_READ_FILES with a path) and nothing else, so
        refusing one below never lets a later entry in;
     2. refuse the ones outside the allowlist (read-only mode) and say so in the first line and once at the end
@@ -1060,10 +1116,12 @@ def _wrap_batch_read(ns: dict[str, Any]) -> None:
        first file as its target and always as ok, so a batch whose first file is outside would show on /activity
        as an ok read of an outside path. The per-file check on _read_file_body (ENTRY_POINTS) stays as a second
        layer;
-    3. sort the rest smallest first. Upstream gives each file "remaining budget / files left" in list order, so a
-       big file early is cut while small files after it leave budget unused (2026-12-09: the same 41.8 KB set
-       read with no cuts smallest-first, and with the 18 KB file cut largest-first). This applies in both modes;
-    4. where upstream still cut a block at its byte budget, say which line to continue from (_with_resume_hints).
+    3. where upstream still cut a block at its byte budget, say which line to continue from (_with_resume_hints).
+
+    Until 2026-12-11 the rest was also sorted smallest first: upstream gave each file "remaining budget / files
+    left" in list order, so a big file early was cut. Upstream v1.16 sizes the slots from estimates first
+    (water-filling) and no longer cuts that sample (tests/test_batch_read.py keeps it as a check), so the sort was
+    dropped and the reply keeps the caller's order.
     """
     name = "_batch_read_files_sync"
     original = ns.get(name)
@@ -1106,13 +1164,81 @@ def _wrap_batch_read(ns: dict[str, Any]) -> None:
             notes.append(f"[提示：一次最多 {limit} 個，只讀了清單上的前 {limit} 個，其餘 {skipped} 個沒讀，請再呼叫一次。]")
         if not kept:
             return "\n\n".join(notes)
-        kept.sort(key=lambda item: _batch_size_key(ns, item))   # stable: equal sizes keep the caller's order
         bound.arguments["files"] = kept
         result = _with_resume_hints(original(*bound.args, **bound.kwargs))
         if refused:
             # upstream's first line counts only what it was given ("共 1 个文件"), which reads as "all done"
             result = f"[本批 {len(head)} 個：讀取 {len(kept)} 個、攔截 {len(refused)} 個（清單在最後）]\n{result}"
         return f"{result}\n\n" + "\n\n".join(notes) if notes else result
+
+    ns[name] = checked
+
+
+def _wrap_batch_search(ns: dict[str, Any]) -> None:
+    """search_files(queries=[...]) (upstream v2.0; was batch_search_files, left out of read-only mode until then).
+
+    Each query searches its own `path`, or the call's `path` when it has none, and upstream runs them in threads
+    straight into the search bodies, past the entry checks. Before upstream sees the list: keep the entries
+    upstream would run (the first _MAX_BATCH_SEARCH_QUERIES with a query) and refuse the ones whose folder is
+    outside the allowlist, saying so once at the end (_denied_note), as _wrap_batch_read does. read_guard stays
+    the layer underneath: it would only turn an outside folder into "no matches", which reads like an answer."""
+    name = "_batch_search_files_sync"
+    original = ns.get(name)
+    if not callable(original):
+        INSTALL_PROBLEMS.append(f"server.py no longer defines {name}() (entry check for search_files queries=)")
+        return
+    signature = inspect.signature(original)
+    missing = [p for p in ("queries", "path") if p not in signature.parameters]
+    if missing:
+        INSTALL_PROBLEMS.append(f"{name}() has no parameter {', '.join(missing)} (entry check for search_files)")
+        return
+    if not isinstance(ns.get("_MAX_BATCH_SEARCH_QUERIES"), int):
+        INSTALL_PROBLEMS.append("server.py no longer defines _MAX_BATCH_SEARCH_QUERIES (search_files queries= limit)")
+
+    def query_of(item: Any) -> str:
+        raw = item if isinstance(item, str) else (item.get("query") if isinstance(item, dict) else None)
+        return str(raw or "").strip()
+
+    def folder_of(item: Any, default: str) -> str:
+        # the way upstream picks it: the entry's own path when it has one (even ""), else the call's
+        if isinstance(item, dict) and item.get("path") is not None:
+            return str(item.get("path"))
+        return default
+
+    @functools.wraps(original)
+    def checked(*args: Any, **kwargs: Any) -> Any:
+        if not READ_GUARD_ACTIVE:
+            return original(*args, **kwargs)
+        try:
+            bound = signature.bind(*args, **kwargs)
+        except TypeError:
+            return original(*args, **kwargs)
+        queries = bound.arguments.get("queries")
+        if not isinstance(queries, list):
+            return original(*args, **kwargs)
+        limit = ns.get("_MAX_BATCH_SEARCH_QUERIES")
+        limit = limit if isinstance(limit, int) and limit > 0 else 8
+        named = [item for item in queries if query_of(item)]
+        if not named:
+            return original(*args, **kwargs)   # upstream's own "no valid query" reply
+        default = str(bound.arguments.get("path") or "")
+        kept: list[Any] = []
+        refused: list[str] = []
+        for item in named[:limit]:
+            target = ns["_resolve_path"](folder_of(item, default))
+            if read_denied(target, "search_files"):
+                refused.append(str(target))
+                continue
+            kept.append(item)
+        if not refused:
+            return original(*args, **kwargs)
+        note = _denied_note(sorted(set(refused)))
+        if not kept:
+            return note
+        bound.arguments["queries"] = kept
+        result = original(*bound.args, **bound.kwargs)
+        head = f"[本批 {len(kept) + len(refused)} 組：搜尋 {len(kept)} 組、攔截 {len(refused)} 組（清單在最後）]"
+        return f"{head}\n{result}\n\n{note}"
 
     ns[name] = checked
 
@@ -1161,6 +1287,41 @@ def install(ns: dict[str, Any]) -> None:
         for name, action, param, as_image in ENTRY_POINTS:
             _wrap_entry(ns, name, action, param, as_image)
         _wrap_batch_read(ns)
+        _wrap_batch_search(ns)
+
+    # read_handoff(action='load'/'list') reads the saved snapshots in interactive_handoff.STATE_DIR (~/.gemini-local-mcp).
+    # Before reading it takes a lock: mkdir of that folder, then open of a lock file. read_guard refuses the open but
+    # has no audit event for mkdir, so a remote call would create the folder and then fail with an exception. When
+    # the folder is not a read root, say so and touch nothing.
+    handoff = ns.get("session_handoff")
+    state_dir = getattr(sys.modules.get("interactive_handoff"), "STATE_DIR", None)
+    if callable(handoff) and isinstance(state_dir, Path):
+        @functools.wraps(handoff)
+        async def handoff_in_roots(*args: Any, **kwargs: Any) -> Any:
+            action = str(kwargs.get("action", args[0] if args else "load") or "load").strip().lower()
+            if READ_GUARD_ACTIVE and action in {"load", "list"} and not is_within_read_roots(state_dir):
+                return (f"這台的跨帳號接力快照放在 {state_dir}，不在允許讀取的範圍內，所以沒有讀。" + _DENIED_WHY
+                        + "需要的話請使用者把這個資料夾加進 MCP_READ_ROOTS。")
+            return await handoff(*args, **kwargs)
+
+        ns["session_handoff"] = handoff_in_roots
+    else:
+        INSTALL_PROBLEMS.append(
+            "server.py no longer has session_handoff() or interactive_handoff.STATE_DIR (read_handoff load/list check)")
+
+    # After an entry check in _SKIP_NEXT_ACTIVITY refused, the caller's own "ok" row is not written.
+    record = ns.get("record_activity")
+    if callable(record):
+        @functools.wraps(record)
+        def record_unless_refused(*args: Any, **kwargs: Any) -> Any:
+            if _skip_next_activity.get():
+                _skip_next_activity.set(False)
+                return None
+            return record(*args, **kwargs)
+
+        ns["record_activity"] = record_unless_refused
+    else:
+        INSTALL_PROBLEMS.append("server.py no longer imports record_activity (activity rows for refusals)")
 
     # Rule files and guides: never list a path the caller cannot read.
     discover_all = ns.get("discover_all")
