@@ -25,3 +25,12 @@ group_names.json
 
 # 別的 repo 用 `todo send` 轉進來的信（含本機路徑與工作方式）；本 repo 遠端公開，只留在本機
 inbox/
+
+# todo-triage 寫檔前的備份（暫存物，不進版控）
+.todo-backups/
+
+# harness 工作層（活清單、dev-log、歸檔）：內容常抄自 inbox、帶本機路徑與工作方式；本 repo 遠端公開，只留在本機
+WIP.md
+.todo.tsv
+docs/dev-log/
+docs/todo-archive.md
