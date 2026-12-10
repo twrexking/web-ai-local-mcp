@@ -22,3 +22,6 @@ group_names.json
 # macOS junk
 .DS_Store
 ._*
+
+# 別的 repo 用 `todo send` 轉進來的信（含本機路徑與工作方式）；本 repo 遠端公開，只留在本機
+inbox/
