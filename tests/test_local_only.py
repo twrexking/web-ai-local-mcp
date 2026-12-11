@@ -51,9 +51,14 @@ WATCHER_BRIDGE = {"/activity/watcher/register", "/activity/watcher/trigger"}
 # 乾淨的本機請求（空的 JSON）就會起外部程式的路由：對照組不打（login 會用新的設定檔開一個看得見的 Chrome 讓人登入）
 SPAWNS_ON_CLEAN = {"/activity/watcher/login"}
 # fork_layer.route_refusal 在唯讀模式關掉的路由（/m/{token} 不在 /activity 底下，另外打）
+# 上游 v2.2 委派模式的控制面：除了本機限定，還要帶 X-MCP-Secret（.mcp_secret 的值），沒帶一律 403。
+# 對照組與本機限定那幾格都帶上密鑰，否則 403 分不出是本機檢查擋的、還是只因為沒帶密鑰（2026-12-11 合 v2.2 時這四條就是這樣空驗）。
+# 測試環境濾掉 MCP_ 開頭的變數，委派模式一定是關的：帶了密鑰的乾淨請求只回清單或 503，不會起 worker。
+DELEGATE_ROUTES = {"/activity/delegate/tasks", "/activity/delegate/tasks/{task_id}", "/activity/delegate/tasks/{task_id}/cancel"}
 READ_ONLY_REFUSED = {"/activity/rollback", "/activity/checkpoints/rollback", "/activity/watcher/toggle",
                      "/activity/watcher/login", "/activity/watcher/register", "/activity/watcher/trigger",
-                     "/activity/mobile-access", "/activity/mobile-access/rotate"}
+                     "/activity/mobile-access", "/activity/mobile-access/rotate",
+                     "/activity/workspace"} | DELEGATE_ROUTES
 
 
 def png(width: int, height: int) -> bytes:
@@ -141,7 +146,10 @@ def registered_routes(code_dir: Path, workspace: Path) -> list[tuple[str, bool]]
     return [(path, "POST" in methods) for path, methods in json.loads(r.stdout.strip().splitlines()[-1])]
 
 
-def local_only(port: int, routes: list[tuple[str, bool]]) -> None:
+def local_only(port: int, routes: list[tuple[str, bool]], secret: str) -> None:
+    def key_for(path: str) -> dict[str, str]:
+        return {"X-MCP-Secret": secret} if path in DELEGATE_ROUTES else {}
+
     restart_last = sorted(routes, key=lambda item: item[0] == "/activity/restart")
     for path, is_post in restart_last:
         if path == "/activity/restart":
@@ -149,14 +157,18 @@ def local_only(port: int, routes: list[tuple[str, bool]]) -> None:
         if path in SPAWNS_ON_CLEAN:
             continue        # 乾淨的請求會真的開一個 Chrome 視窗（2026-12-11 第一次跑就開了一個）；只驗下面的 403
         method = "POST" if is_post else "GET"
-        status, text = request(port, method, path, clean_post_headers(port) if is_post else None, "{}" if is_post else None)
+        clean = (clean_post_headers(port) if is_post else {}) | key_for(path)
+        status, text = request(port, method, path, clean, "{}" if is_post else None)
         check(status not in (0, 403), f"對照組：{method} {path} 乾淨的本機請求不是 403（這條路是通的）", f"{status} {text[:80]}")
+        if path in DELEGATE_ROUTES:
+            status, text = request(port, method, path, clean_post_headers(port) if is_post else None, "{}" if is_post else None)
+            check(status == 403, f"對照組：{method} {path} 同一個請求不帶密鑰 → 403（密鑰檢查是活的）", f"{status} {text[:80]}")
     for path, is_post in routes:
         method = "POST" if is_post else "GET"
         body = "{}" if is_post else None
 
         def hit(label: str, headers: dict[str, str], host: str | None = None) -> None:
-            status, text = request(port, method, path, headers, body, host)
+            status, text = request(port, method, path, headers | key_for(path), body, host)
             check(status == 403, f"本機限定：{method} {path} {label} → 403", f"{status} {text[:80]}")
 
         clean = clean_post_headers(port) if is_post else {}
@@ -192,7 +204,7 @@ def routes_now(code: Path, ws: Path) -> list[tuple[str, bool]]:
 
 
 def read_only_routes(code: Path, ws: Path) -> None:
-    proc, port, _secret = start(code, ws, None)
+    proc, port, secret = start(code, ws, None)
     info = health(port)
     check(info.get("mode") == "read-only" and info.get("read_roots") == 1 and info.get("status") == "ok",
           "唯讀：/health 有 fork 補的 mode、read_roots，上游原本的欄位也還在", str(info))
@@ -206,17 +218,18 @@ def read_only_routes(code: Path, ws: Path) -> None:
             statuses.append((status, "read_only" in text))
     check(all(s == (403, True) for s in statuses) and victim.read_text(encoding="utf-8") == "keep\n",
           "唯讀：/activity/rollback 對任何編號都拒絕（403、講明是唯讀），工作區的檔沒被動到", str(statuses))
-    # 上游 v2.0 新增、fork 在唯讀模式關掉的路由：乾淨的本機請求也回 403、講明是唯讀
-    present = {p for p, _ in routes_now(code, ws)}
-    other = sorted((READ_ONLY_REFUSED - {"/activity/rollback"}) & present)
+    # 上游 v2.0 以後新增、fork 在唯讀模式關掉的路由：照服務實際註冊的每個方法，乾淨的本機請求（委派的帶密鑰）也回 403、講明是唯讀
+    regs = [(p, post) for p, post in routes_now(code, ws) if p in READ_ONLY_REFUSED - {"/activity/rollback"}]
     got = {}
-    for path in other:
-        method = "GET" if path == "/activity/mobile-access" else "POST"
-        status, text = request(port, method, path, clean_post_headers(port) if method == "POST" else None,
-                               "{}" if method == "POST" else None)
-        got[path] = (status, "read_only" in text)
-    check(len(other) == len(READ_ONLY_REFUSED) - 1 and all(v == (403, True) for v in got.values()),
-          "唯讀：上游 v2.0 會寫檔、起無頭瀏覽器、開手機遠端檢視的路由都回 403（講明是唯讀）", str(got))
+    for path, is_post in regs:
+        method = "POST" if is_post else "GET"
+        headers = (clean_post_headers(port) if is_post else {}) | ({"X-MCP-Secret": secret} if path in DELEGATE_ROUTES else {})
+        status, text = request(port, method, path, headers, "{}" if is_post else None)
+        got[f"{method} {path}"] = (status, "read_only" in text)
+    covered = {p for p, _ in regs}
+    check(covered == READ_ONLY_REFUSED - {"/activity/rollback"} and all(v == (403, True) for v in got.values()),
+          "唯讀：上游 v2.0〜v2.2 會寫檔、切工作區、起無頭瀏覽器、開手機遠端檢視的路由，每個方法都回 403（講明是唯讀）",
+          f"沒註冊：{sorted(READ_ONLY_REFUSED - {'/activity/rollback'} - covered)} {got}")
     status, text = request(port, "GET", "/m/abcdefghijklmnop")
     check(status == 403 and "read_only" in text and "set-cookie" not in text.lower(),
           "唯讀：手機登入網址 /m/<token> 回 403、不發 cookie", f"{status} {text[:80]}")
@@ -346,7 +359,7 @@ def main() -> int:
         check(KNOWN_ROUTES <= {p for p, _ in routes}, "前提：取得到服務實際註冊的 /activity 路由清單", str(routes))
         print(f"路由 {len(routes)} 條：" + "、".join(("POST " if post else "GET ") + p for p, post in routes), flush=True)
 
-        proc, port, _secret = start(code, ws, "0")
+        proc, port, secret = start(code, ws, "0")
         check(health(port).get("mode") == "read-write", "前提：可寫模式的服務起得來", str(health(port)))
         status, page = request(port, "GET", "/activity")
         status2, text = request(port, "GET", "/activity/events")
@@ -359,7 +372,7 @@ def main() -> int:
         check(status2 == 200 and isinstance(fork, dict) and fork.get("mode") == "read-write" and fork.get("read_roots_unrestricted") is True
               and fork.get("tools") == [] and fork.get("read_roots") == [],
               "可寫模式：/activity/events 的 fork 資料標明可寫、不套用讀取範圍", str(fork))
-        local_only(port, routes)
+        local_only(port, routes, secret)
         if any(p == "/activity/restart" for p, _ in routes):
             hot_restart(port, proc)
         stop(proc, code, port)

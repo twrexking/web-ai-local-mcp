@@ -2,6 +2,44 @@
 
 All notable changes to `web-ai-local-mcp` are documented in this file.
 
+## [v2.2.0] - 2026-12-11
+
+### Added — Clean-Room Delegate Mode & Native CDP `--attach`
+- **Local Delegate Task Bus (`task_bus.py`, `server.py`, `activity_monitor.py`)**:
+  - Opt-in Delegate Mode (`MCP_ENABLE_DELEGATE=1` or `--enable-delegate`, default `0` preserving the 20-tool default matrix) exposing `get_pending_task` (read-only) and `report_task_done` (write) MCP tools plus localhost-only, same-origin, constant-time `X-MCP-Secret`-authenticated control-plane routes (`/activity/delegate/tasks`, `/activity/delegate/tasks/{task_id}?wait=0..60`, `/activity/delegate/tasks/{task_id}/cancel`).
+  - Strict `<= 3 KiB` UTF-8 structured JSON report cap (`status`, `summary`, `tests_passed`, `blockers`, `mediums`, `minors`, `next_actions`, `artifacts`) with `secrets_guard.redact_secrets()` enforcement, `dispatching -> pending -> running -> passed|failed|needs_human|cancelled` race-free state machine, and non-evicting active task capacity guardrails.
+  - Hardened attachment validation: up to 6 local image/PDF/text files (`<= 20 MiB` each), macOS case-insensitive APFS path normalization, workspace/system-temp boundary enforcement, and credential/secret filename & directory blocking.
+- **Native Chrome CDP `--attach` & Auto-Dispatch (`scripts/headless-resume-worker.mjs`, `headless_resume.py`)**:
+  - Uploads local screenshots/PDFs natively into Gemini Web's vision pipeline via `DOM.setFileInputFiles` (with `Page.setInterceptFileChooserDialog` and upload-progress polling), selects `@Web AI Local MCP`, verifies prompt insertion and submission (supporting multi-account `/u/<N>/app/<id>` URLs), and enforces unified worker deadlines + RPC `id` verification.
+- **Zero-Token Blocking CLI & Claude Code Drop-In Rule (`scripts/delegate-to-gemini.py`, `examples/CLAUDE_DELEGATE_RULE.md`)**:
+  - Stdlib-only CLI (`--mode verify|review|verify-and-review|visual-acceptance|custom`, `--cwd`, `--test-cmd`, `--attach`, `--no-cdp`, `--format json|text`) that bypasses proxy env vars for loopback, auto-reads `.mcp_secret`, blocks locally with **0 external LLM tokens spent waiting**, and returns exit codes `0` (`passed`), `1` (`failed`), `4` (`needs_human`), or `2` (error/timeout).
+  - Includes a ready-to-paste `CLAUDE.md` rule template in `examples/CLAUDE_DELEGATE_RULE.md`.
+
+## [v2.1.0] - 2026-12-10
+
+### Added — Kernel Reliability, Concurrency & Security Enhancements (Batch 1)
+- **Optimistic-Lock CAS (`expected_sha256`) & Raw-Byte Hash Headers (`server.py`)**:
+  - `read_file` headers now include `sha256:<16hex>` computed from raw file bytes.
+  - `edit_file` (both single and batch `edits`) supports optional `expected_sha256` optimistic-lock compare-and-swap validation to prevent silent clobbering on concurrent edits.
+- **Runtime `.mcp_secret` Redaction & Hard Block on `[REDACTED` Write-Back (`secrets_guard.py`, `server.py`)**:
+  - `secrets_guard.redact_secrets()` registers and masks the active runtime `/mcp/<secret>` literal alongside `.env.secrets` and `.mcp_secret` on disk.
+  - `edit_file` and `write_file` hard-reject any edit that introduces new `[REDACTED` placeholder tokens, preventing redacted tool output from overwriting real credentials or configs.
+- **Structured Continuation JSON on Truncated Reads (`server.py`)**:
+  - When `read_file` truncates output, it appends a compact JSON continuation footer (`last_output_line`, `remaining_start_line`, `total_lines`) for deterministic pagination.
+- **Full Declaration Line Ranges & Large-Diff Symbol Summary (`code_outline.py`, `server.py`)**:
+  - `code_outline` outputs complete `Lstart-Lend` declaration spans (including multiline signatures).
+  - Large unified diffs automatically prepend a `[SYMBOL SUMMARY]` header summarizing affected symbols.
+- **Zero-Shell Deterministic Preflight & ASGI Hardening (`server.py`)**:
+  - `inspect_project` performs zero-shell deterministic preflight checks (lockfiles/manifests, `.github/workflows`, Git dirty status) before any command execution.
+  - Enforced constant-time `hmac.compare_digest` verification on `/mcp/<secret>` and a strict 16 MiB ASGI request body cap.
+
+### Added — Activity Monitor Doctor & Zero-Restart Workspace Hot-Switch (Batch 2)
+- **One-Click Environment Doctor (`GET /activity/doctor`, `static/activity.html`, `server.py`)**:
+  - Localhost-only deterministic health check modal in `/activity` covering Python/venv runtime, default workspace accessibility & disk space, `.mcp_secret` / `.env` permissions (never reading values), CLI toolchain (`git`, `rg`, `node`, `cloudflared`, `gh`), macOS Seatbelt sandbox, runtime concurrency state, and headless watcher health (with secret redaction before truncation).
+- **Zero-Restart Default Workspace Hot-Switch (`POST /activity/workspace`, `safety.py`, `skills_scanner.py`, `activity_monitor.py`, `project_memory.py`, `server.py`, `static/activity.html`)**:
+  - Switch `LOCAL_MCP_WORKSPACE` live from `/activity` without restarting the server or rotating the Cloudflare tunnel URL, atomically refreshing `safety.py`, `skills_scanner.py`, `project_memory.py`, and `activity_monitor.py` for the active process and subsequent hot-restarts (cold restarts via `start.sh` restore `.env`).
+  - Protected by strict localhost-only control-plane guardrails (`127.0.0.1` / `localhost` / `[::1]` only, `Content-Type: application/json` enforcement, blocking Cloudflare/proxy headers and cross-origin requests), conflict rejection (`409`) when background jobs, active file/repo/memory writes, or a pending restart are in progress, and path guardrails blocking relative paths, `BASE_DIR`, `HOME_DIR`, `/Users`, `/Volumes`, volume roots, and sensitive dot-directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.config`, `~/.claude`, `~/.gemini-local-mcp`).
+
 ## [v2.0.1] - 2026-12-10
 
 ### Added

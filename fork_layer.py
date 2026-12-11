@@ -112,6 +112,10 @@ READ_ONLY_EXCLUDED = frozenset(
         # upstream v1.11: runs git rev-parse / status --short / log -n 3, which read_guard refuses, so its Git
         # section would always be empty; the rest is list_files + rule files + memory titles
         "inspect_project",
+        # upstream v2.2 Delegate Mode (only registered with MCP_ENABLE_DELEGATE=1): annotated read-only, but claiming
+        # moves the task from pending to running in task_bus, and the tasks come from the delegate control plane,
+        # which read-only mode switches off (see _REFUSED_ROUTES). Its partner report_task_done is a write tool.
+        "get_pending_task",
     }
 )
 
@@ -145,7 +149,15 @@ if READ_ONLY and os.environ.get("LOCAL_MCP_VISION_CMD", "").strip():
 #     whoever holds the phone token, without the MCP secret. The activity log carries paths and snippets of what
 #     was read, so in read-only mode it stays on this Mac. Without /m/ no viewer cookie is ever issued, which also
 #     keeps /activity/artifact-preview and /activity/events local.
-# Left on: /activity/checkpoints/diff, /activity/steering-note, /activity/sandbox/toggle, /activity/artifact-preview
+# Upstream v2.1 / v2.2 routes switched off in read-only mode (reviewed 2026-12-11):
+#   - /activity/workspace switches the default workspace live: safety.set_default_workspace() rewrites
+#     os.environ["LOCAL_MCP_WORKSPACE"], which the hot restart here reads to tell where the workspace came from
+#     (_workspace_origin), and the workspace is part of the read allowlist. Change it in .env and hot-restart instead,
+#     so the change is previewed and confirmed;
+#   - /activity/delegate/tasks(/{task_id}(/cancel)) is the Delegate Mode control plane: creating a task starts the
+#     headless worker (node + Chrome with the user's Google cookies), like /activity/watcher/*.
+# Left on: /activity/checkpoints/diff, /activity/steering-note, /activity/sandbox/toggle, /activity/artifact-preview,
+# /activity/doctor (v2.1: shutil.which, disk usage and file modes only, no process started)
 # (local only, nothing written that a remote caller can use).
 _ROLLBACK_REFUSAL = "唯讀模式不支援撤銷改動（這個模式本來就沒有寫入工具）。"
 _REFUSED_ROUTES: dict[str, str] = {
@@ -158,6 +170,10 @@ _REFUSED_ROUTES: dict[str, str] = {
     "/m/{token}": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
     "/activity/mobile-access": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
     "/activity/mobile-access/rotate": "唯讀模式不開放手機遠端檢視（監控頁只在本機看得到）。",
+    "/activity/workspace": "唯讀模式不在監控頁切換工作區（工作區是讀取範圍的一部分）；請改 .env 的 LOCAL_MCP_WORKSPACE 再熱重啟。",
+    "/activity/delegate/tasks": "唯讀模式不啟用委派模式（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/activity/delegate/tasks/{task_id}": "唯讀模式不啟用委派模式（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
+    "/activity/delegate/tasks/{task_id}/cancel": "唯讀模式不啟用委派模式（它會用你的 Chrome 登入狀態起無頭瀏覽器）。",
 }
 
 

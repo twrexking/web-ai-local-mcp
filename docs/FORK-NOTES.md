@@ -88,6 +88,14 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
   - **批次讀檔的排序拿掉**：上游 v1.16 改成先照預估量分配預算，2026-12-09 那組「大檔排第一會被切」的樣本上游原版已經不切。排序沒有作用、還讓回覆順序跟模型要的不一樣，所以拿掉；「只讀前 6 個」「拒絕訊息只寫一次」「被切時補從哪一行接著讀」照舊。`test_batch_read.py` 第 1 段留著當檢查：上游哪天又切了，那格會紅。
   - 啟動時 `restore_watcher_config()` 會照 `~/.gemini-local-mcp` 裡存的設定恢復背景續跑；這台沒開過，唯讀模式下又開不起來，沒另外擋。
 
+- **上游 v2.2.0 合併（2026-12-11，上游 5 筆：v2.1.0 兩批＋v2.2.0 委派模式）**：
+  - **起服務的方式沒變**：`main()` 仍是 `mcp.streamable_http_app()` 交給 uvicorn（外面包上游自己的 `_LanReadOnlyGateMiddleware`），fork 的掛點照常生效。試合併沒有衝突。
+  - **`/activity/workspace`（v2.1，監控頁直接切換預設工作區、不用重啟）在唯讀模式回 403**：上游的 `safety.set_default_workspace()` 會改寫 `os.environ["LOCAL_MCP_WORKSPACE"]`，fork 的熱重啟靠這個值判斷工作區從哪來（`_workspace_origin()`），而工作區又是讀取範圍的一部分。唯讀模式要換工作區就改 `.env` 再熱重啟，改動會先預覽、確認。
+  - **委派模式（v2.2，`MCP_ENABLE_DELEGATE=1` 才開）**：控制面 `/activity/delegate/tasks`、`/activity/delegate/tasks/{task_id}`、`/activity/delegate/tasks/{task_id}/cancel` 在唯讀模式一律 403。建立任務會起無頭 worker（node＋帶你 Google 登入狀態的 Chrome），理由跟 watcher 那幾條一樣。工具 `get_pending_task` 上游標成唯讀，但領取會把任務從 pending 改成 running，任務也只能從唯讀模式關掉的控制面來，所以列進排除名單；`report_task_done` 是寫入工具。兩支都只在委派模式開著時才註冊。
+  - **`/activity/doctor`（v2.1，環境健檢）留著**：只用 `shutil.which`、磁碟用量與檔案權限，不起行程、不寫東西，先過 `is_local_only_request`。
+  - **測試**：委派的三條路徑除了本機限定，還要帶 `X-MCP-Secret`（`.mcp_secret` 的值），沒帶一律 403。原本 `test_local_only.py` 對每條路由打的乾淨請求都沒帶密鑰，合併後這三條的對照組紅了；「本機限定」那幾格雖然是綠的，但 403 是因為沒帶密鑰，等於沒驗到本機檢查。現在這三條的每個請求都帶密鑰，另外加一格「同一個請求不帶密鑰 → 403」。唯讀拒絕那格改成照服務實際註冊的每個方法逐條打（同一條路徑可能有 GET 和 POST 兩個註冊）。
+  - 其他上游改動不影響唯讀模式：`read_file` 的標頭多了 `sha256`、被切時多一段續讀 JSON（`test_batch_read.py` 照舊全綠）；`edit_file`／`write_file` 拒絕寫回 `[REDACTED` 佔位；`inspect_project` 多了不起 shell 的前置檢查（本來就排除）。
+
 ### 熱重啟會重新讀 `.env`（2026-12-08）
 
 `.env` 是 `start.sh` 讀進來、變成環境變數交給服務的，`server.py` 自己不讀。上游的熱重啟是原地重新執行，沿用舊的環境變數，所以原本改了 `.env` 一定要 Control + C 重跑 `start.sh`，網址會換、要重貼。

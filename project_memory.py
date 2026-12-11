@@ -24,9 +24,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from safety import DEFAULT_WORKSPACE, HOME_DIR, is_protected_write_path
+from safety import HOME_DIR, get_default_workspace, is_protected_write_path
 
 _MEMORY_WRITE_LOCK = threading.Lock()
+
+
+def is_memory_write_active() -> bool:
+    """Return True if a project memory write is currently holding _MEMORY_WRITE_LOCK."""
+    return _MEMORY_WRITE_LOCK.locked()
 _MAX_MEMORY_READ_BYTES = 32 * 1024
 _MAX_ANTIGRAVITY_KNOWLEDGE_FILES = 300
 _MAX_ANTIGRAVITY_BRAIN_DIRS = 40
@@ -241,9 +246,9 @@ def resolve_project_root(target: Path) -> Path:
     except OSError:
         pass
 
-    # If inside DEFAULT_WORKSPACE, walk top-down preferring outermost .git
+    # If inside default workspace, walk top-down preferring outermost .git
     try:
-        ws = DEFAULT_WORKSPACE.resolve()
+        ws = get_default_workspace().resolve()
         if cur == ws:
             return cur
         if cur.is_relative_to(ws):
