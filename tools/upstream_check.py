@@ -69,6 +69,7 @@ WATCHED = (
 )
 # fork_layer.py 直接讀的上游模組層級名稱（不是函式）：(檔名, 名稱)。沒了的話對應的功能會退回或拒絕啟動。
 WATCHED_NAMES = (
+    ("server.py", "READ_ONLY_ANNOTATIONS"),   # fork_stats 的兩支工具用它註冊（2026-12-11）
     ("server.py", "_START_SCRIPT"),              # 熱重啟要 exec 的那支；沒有它熱重啟接不上（回「請重跑 start.sh」）
     ("server.py", "_MAX_BATCH_READ_FILES"),      # read_file(files=) 一次幾個
     ("server.py", "_MAX_BATCH_SEARCH_QUERIES"),  # search_files(queries=) 一次幾組

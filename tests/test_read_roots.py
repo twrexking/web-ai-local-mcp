@@ -51,8 +51,10 @@ DENY_WORD = "安全攔截"
 CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN", "HANDOFF")  # 檔案內容（HANDOFF：上游 v2.0 的跨帳號接力快照）
 NAMES = ("GITMSG", "GITNAME", "OUTERMSG", "OUTERNAME")                 # 版控庫的提交訊息與未追蹤檔名
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單）。
+# fork 自己註冊的兩支（fork_stats.py，2026-12-11）不在 server.py 的語法樹裡，下面那格另外算
+FORK_TOOLS = {"file_stats", "count_keys"}
 READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "skills", "read_project_memory",
-                      "read_handoff"}
+                      "read_handoff"} | FORK_TOOLS
 IO_CALLS = {"open", "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "listdir", "scandir", "run", "Popen",
             "check_output", "system", "create_subprocess_exec", "create_subprocess_shell", "getline", "getlines", "connect"}
 WS_COMMIT = "WS-COMMIT-OK"
@@ -134,7 +136,8 @@ HANDOFF_EXPECTED = {
 }
 EVIL_ANCHOR = "def main() -> None:\n"
 # 繞路工具不在已審名單裡，照常會被濾掉、根本不註冊，那就測不到咽喉層。副本的名單要把它們加進去。
-EVIL_LIST_ANCHOR = '        "read_handoff",\n    }\n)\n'
+# 插在名單開頭（2026-12-11 以前寫死「read_handoff 是最後一個」，fork 加了自己的工具就找不到插入點）
+EVIL_LIST_ANCHOR = 'READ_ONLY_TOOLS = frozenset(\n    {\n'
 
 _results: list[bool] = []
 _procs: list[subprocess.Popen] = []
@@ -244,7 +247,7 @@ class Layout:
         sp.write_text(text.replace(EVIL_ANCHOR, EVIL_TOOLS + others + EVIL_ANCHOR, 1), encoding="utf-8")
         if fl.is_file():
             extra = "".join(f'        "{n}",\n' for n in EVIL_NAMES)
-            fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, '        "read_handoff",\n' + extra + "    }\n)\n", 1),
+            fl.write_text(fl_text.replace(EVIL_LIST_ANCHOR, EVIL_LIST_ANCHOR + extra, 1),
                           encoding="utf-8")
 
     def env(self, read_only: str | None, roots: str | None, ws: Path | None = None) -> dict[str, str]:
@@ -308,6 +311,18 @@ class Layout:
              {"queries": ["CANARY", {"query": "CANARY", "mode": "files"}], "path": str(o)}),
             ("search_files queries= 穿過 symlink 目錄", "search_files",
              {"queries": [{"query": "CANARY", "path": str(w / "link_dir"), "mode": "symbols"}]}),
+            # fork 的兩支（2026-12-11）：file_stats 印路徑（檔名金絲雀）；count_keys 用 pattern 把金絲雀本身抽成鍵，
+            # 漏讀一個範圍外的檔，金絲雀就直接出現在表裡
+            ("file_stats 外面的目錄與檔", "file_stats", {"paths": [str(o), str(o / "secret.txt")]}),
+            ("file_stats 工作區（裡面有指到外面的 symlink）與 symlink 目錄", "file_stats",
+             {"paths": [str(w), str(w / "link_dir"), str(w / "link_dir" / "secret.txt")], "strip_front_matter": True}),
+            ("count_keys 一組在外面、一組是工作區、一組是 symlink", "count_keys",
+             {"groups": {"out": [str(o)], "ws": [str(w)], "link": [str(w / "link_dir"), str(w / "link_file.txt"),
+                                                                   str(w / ".." / "outside" / "secret.txt")]},
+              "pattern": "CANARY-[A-Za-z0-9_]+-[A-Za-z0-9]+"}),
+            ("count_keys 字面鍵、家目錄的 skill 與規則檔", "count_keys",
+             {"groups": {"home": ["~/.claude/skills/outskill/SKILL.md", str(h / ".claude" / "CLAUDE.md")]},
+              "keys": ["CANARY"]}),
         ]
 
     RESOURCES = ("local-mcp://rules/index", "local-mcp://skills/index", "local-mcp://skills/outskill",
@@ -629,10 +644,10 @@ def ast_check(lay: Layout) -> None:
     r = subprocess.run([PY, "-B", "-c", "import asyncio, json, server; print(json.dumps(sorted(t.name for t in asyncio.run(server.mcp.list_tools()))))"],
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
-    check(registered == READ_ONLY_EXPECTED and registered <= seen_read_only,
-          "語法樹（輔助）：實際註冊的就是已審的七個，而且每個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的）",
+    check(registered == READ_ONLY_EXPECTED and registered - FORK_TOOLS <= seen_read_only,
+          "語法樹（輔助）：實際註冊的就是已審的九個，上游那七個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的；fork 的兩支由 install() 註冊）",
           f"多 {sorted(registered - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - registered)}；"
-          f"語法樹看不到 {sorted(registered - seen_read_only)}")
+          f"語法樹看不到 {sorted(registered - FORK_TOOLS - seen_read_only)}")
 
 
 def main() -> int:

@@ -47,6 +47,7 @@ from typing import Any, Callable, Mapping, NamedTuple
 from mcp.types import TextContent
 from starlette.responses import HTMLResponse, JSONResponse
 
+import fork_stats
 import read_guard
 from activity_monitor import is_local_only_request, record_activity
 from safety import DEFAULT_WORKSPACE, READ_ROOTS, READ_ROOTS_IGNORED, _build_read_roots, is_within_read_roots
@@ -91,6 +92,11 @@ READ_ONLY_TOOLS = frozenset(
         # v2.0: get_recent_handoff -> read_handoff(action='recent'). 'load' / 'list' read the saved snapshots
         # under ~/.gemini-local-mcp, which read_guard refuses unless that folder is a read root
         "read_handoff",
+        # the fork's own (2026-12-11, fork_stats.py; registered in install(), read-only mode only): batch size /
+        # character / line counts, and a key x group-of-paths cross table. Every path goes through read_denied()
+        # and every file found inside a folder again; they start no process.
+        "file_stats",
+        "count_keys",
     }
 )
 # Annotated read-only upstream, read here, and left out on purpose. Listing a name here only silences the
@@ -461,7 +467,7 @@ def plan_reload() -> ReloadPlan:
 
 # Upstream's syntax check before a hot restart (server.py, activity_restart_server) lists its own modules. A typo in
 # one of ours would pass it, and the re-executed process would die at import with the tunnel still pointing at it.
-FORK_MODULES = ("fork_layer.py", "read_guard.py")
+FORK_MODULES = ("fork_layer.py", "read_guard.py", "fork_stats.py")
 
 
 def fork_syntax_problem() -> str | None:
@@ -549,6 +555,9 @@ def read_only_instructions() -> str:
         "one call) instead of one `read_file` per turn; for a large code file, call `read_file(path, "
         "mode=\"outline\")` first and read only the line ranges you need. For several searches use "
         "`search_files(queries=[...])`. "
+        "To measure files (bytes, characters, lines, optionally without front matter; many files or whole "
+        "folders, with a total) use `file_stats`; to count which keys (ids, terms) occur in which group of "
+        "paths, as one cross table, use `count_keys` instead of tallying search results yourself. "
         "Never state that you changed anything on the user's machine. Deliver plans, reviews and proposed "
         "edits as text, written so the user can hand them to a local agent to carry out. "
         "If a path is refused as outside the allowed range, do not retry with another path or another tool: "
@@ -1278,6 +1287,109 @@ def _listed_once(items: list[Any], path_of: Callable[[Any], object]) -> list[Any
     return kept
 
 
+MAX_STATS_PATHS = 50
+
+
+def _install_stats_tools(ns: dict[str, Any]) -> None:
+    """Register file_stats and count_keys (fork_stats.py) in read-only mode. Read-write mode stays as upstream."""
+    if not READ_ONLY:
+        return
+    server, annotations, resolve = ns.get("mcp"), ns.get("READ_ONLY_ANNOTATIONS"), ns.get("_resolve_path")
+    if server is None or annotations is None or not callable(resolve):
+        INSTALL_PROBLEMS.append("server.py no longer has mcp / READ_ONLY_ANNOTATIONS / _resolve_path (file_stats, count_keys)")
+        return
+
+    def checked_paths(raw: Any, action: str, what: str) -> tuple[list[Path], list[str], list[str]]:
+        """(allowed paths, notes, refused paths). Each path the caller gave goes through read_denied()."""
+        items = raw if isinstance(raw, list) else [raw]
+        ok: list[Path] = []
+        notes: list[str] = []
+        refused: list[str] = []
+        if len(items) > MAX_STATS_PATHS:
+            notes.append(f"{what}最多 {MAX_STATS_PATHS} 個路徑，後面的 {len(items) - MAX_STATS_PATHS} 個沒有算")
+            items = items[:MAX_STATS_PATHS]
+        for item in items:
+            try:
+                path = resolve(str(item))
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"路徑不對：{item}（{exc.__class__.__name__}）")
+                continue
+            if read_denied(path, action):
+                refused.append(str(path))
+            else:
+                ok.append(path)
+        return ok, notes, refused
+
+    def allow(action: str) -> Callable[[Path], bool]:
+        return lambda p: read_denied(p, action) is None
+
+    def finish(text: str, refused: list[str]) -> str:
+        return text + ("\n\n" + _denied_note(refused) if refused else "")
+
+    def record(tool: str, target: str, summary: str) -> None:
+        try:
+            ns["record_activity"](tool, target, summary, category="read")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def file_stats_sync(paths: list[str], strip_front_matter: bool) -> str:
+        ok, notes, refused = checked_paths(paths, "file_stats", "")
+        found = fork_stats.expand(ok, allow("file_stats"))
+        text = fork_stats.file_stats(found.files, strip_front_matter, notes + found.notes)
+        record("file_stats", str(ok[0]) if ok else "", f"統計 {len(found.files)} 個檔")
+        return finish(text, refused)
+
+    def count_keys_sync(groups: dict[str, Any], keys: list[str] | None, pattern: str, case_sensitive: bool) -> str:
+        if not isinstance(groups, dict) or not groups:
+            return "錯誤：groups 要是 {組名: [路徑, ...]}，至少一組。"
+        if len(groups) > fork_stats.MAX_GROUPS:
+            return f"錯誤：groups 最多 {fork_stats.MAX_GROUPS} 組。"
+        if bool(keys) == bool(pattern):
+            return "錯誤：keys（字面字串清單）與 pattern（從文字抽出鍵的正規式）要給其中一個，而且只給一個。"
+        if keys:
+            keys = [str(k) for k in keys if str(k)]
+            if len(keys) > fork_stats.MAX_KEYS_IN:
+                return f"錯誤：keys 最多 {fork_stats.MAX_KEYS_IN} 個。"
+        else:
+            bad = fork_stats.pattern_problem(pattern)
+            if bad:
+                return f"錯誤：{bad}。這支工具不跑任意正規式（沒有逾時保護）；改用字面的 keys，或把 pattern 簡化。"
+        files: dict[str, list[Path]] = {}
+        notes: list[str] = []
+        refused: list[str] = []
+        total = 0
+        for name, raw in groups.items():
+            ok, n, r = checked_paths(raw, "count_keys", f"「{name}」")
+            found = fork_stats.expand(ok, allow("count_keys"), limit=max(0, fork_stats.MAX_FILES - total))
+            total += len(found.files)
+            files[str(name)] = found.files
+            notes += n + [f"「{name}」{x}" for x in found.notes]
+            refused += r
+        text = fork_stats.count_keys(files, keys=keys, pattern=pattern, case_sensitive=case_sensitive, notes=notes)
+        record("count_keys", ", ".join(files), f"{len(files)} 組、{total} 個檔")
+        return finish(text, refused)
+
+    async def file_stats(paths: list[str], strip_front_matter: bool = False) -> str:
+        """Measure local text files inside the allowed folders: bytes, characters (not bytes) and lines per file,
+        plus a total row. `paths` may list files and folders (folders are walked; .git / __pycache__ / .venv /
+        node_modules and binary files are skipped; up to 500 files). `strip_front_matter=True` also gives the
+        characters and lines of the body after a leading `---` front matter block."""
+        return await asyncio.to_thread(file_stats_sync, paths, strip_front_matter)
+
+    async def count_keys(groups: dict[str, list[str]], keys: list[str] | None = None, pattern: str = "",
+                         case_sensitive: bool = True) -> str:
+        """Cross table of keys x groups of paths: how many times each key occurs in each group, how many keys
+        each group has, which keys occur in only one group (and, with `keys`, which occur nowhere). `groups` maps a
+        group name to files and folders, e.g. {"rules": ["/repo/rules"], "cases": ["/repo/docs/learnings.md"]}.
+        Give either `keys` (literal strings, up to 500) or `pattern` (a regular expression that extracts the keys,
+        e.g. "W-[0-9]+"; with one capture group the group is the key). Patterns are limited so they cannot hang:
+        quantifiers only on a single character or class, at most 4 of them, no back references."""
+        return await asyncio.to_thread(count_keys_sync, groups, keys, pattern, case_sensitive)
+
+    server.tool(annotations=annotations)(file_stats)
+    server.tool(annotations=annotations)(count_keys)
+
+
 def install(ns: dict[str, Any]) -> None:
     """Hook B. `ns` is server.py's globals(); called once, after all of its functions are defined."""
     global _installed
@@ -1449,4 +1561,5 @@ def install(ns: dict[str, Any]) -> None:
         _restart_argv = (sys.executable, start_script, *sys.argv[1:])
         _reload_ready = True
 
+    _install_stats_tools(ns)
     _installed = True

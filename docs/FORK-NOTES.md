@@ -150,6 +150,16 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 - 沒有 `run_command` 之後，唯讀的命令（看版本歷史、全文搜尋以外的查詢）也跑不了。
 - 讀得到哪些檔由下一節的允許清單管；把 `MCP_READ_ROOTS` 設成 `*` 就等於沒有範圍限制。
 
+## fork 自己的兩支工具：file_stats、count_keys（2026-12-11）
+
+計畫在 `docs/plan-log/2026-12-11-唯讀統計與鍵對照工具.md`。只在唯讀模式註冊（可寫模式跟上游一模一樣）；本體在 `fork_stats.py`，註冊與路徑檢查在 `fork_layer._install_stats_tools()`，`server.py` 不動。
+
+- `file_stats(paths, strip_front_matter=False)`：每個檔的位元組、字元、行數與合計；`strip_front_matter` 另算去掉開頭 `---` 區塊後的本文。可以給目錄（照名稱排序走下去，跳過 `.git`／`__pycache__`／`.venv`／`node_modules` 與二進位檔，不跟目錄 symlink），一次最多 500 個檔，碰到上限講明截斷。
+- `count_keys(groups, keys=None, pattern="", case_sensitive=True)`：`groups` 是「組名 → 路徑清單」，輸出每個鍵在每組出現幾次、每組幾個鍵、只出現在一組的鍵、（給 `keys` 時）哪組都沒有的鍵。審查問「這幾百個編號各出現在哪幾組檔案」時，模型不用自己拿 `search_files` 的結果做集合運算。
+- 為什麼不直接跑任意正規式：Python 的 `re` 沒有逾時，回溯爆炸會卡住一條工作執行緒，咽喉層也不放子行程。所以 `pattern` 只收回溯有上限的寫法：200 字元以內、量詞只能接在單一字元或字元類後面（不能接群組或分支，`(a+)+`、`(a|aa)*` 這類會擋）、量詞最多 4 個、不收反向參照；超過 4,000 字元的行不比對、在輸出裡註明幾行。要找的是固定字串就用 `keys`。
+- 範圍：使用者給的每個路徑先過 `read_denied()`（擋下的記 blocked、回覆最後附一次拒絕說明）；展開目錄找到的每個檔再過一次（目錄裡的 symlink 可能指到外面）；最下面還有咽喉層。輸出只有數字、路徑與鍵，不印檔案內容——但鍵本身就是從內容抽出來的，所以範圍外的檔一個字都不能讀到；`test_read_roots.py` 的金絲雀把兩支各打一遍。
+- 每次呼叫記一筆活動紀錄（上游的工具各自記，fork 註冊的不會自動進去）。
+
 ## 工作區直接指到一個 repo 時也會提醒讀規則（2026-12-07）
 
 上游的設計是 `LOCAL_MCP_WORKSPACE` 指到放很多專案的母目錄，所以判「哪個是專案根」時把工作區自己排除在外。
@@ -334,7 +344,7 @@ POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` �
 ## 測試
 
 ```bash
-tests/run-all.sh                                  # 九支一起跑，約兩分鐘
+tests/run-all.sh                                  # 十支一起跑，約兩分半
 PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 worktree 裡跑
 ```
 
@@ -347,6 +357,7 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 | `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下關掉的路由（rollback、checkpoints、watcher、手機檢視）、`LOCAL_MCP_VISION_CMD` 不被執行；唯讀狀態列（資料是不是生效的那一份、不是本機請求拿不到、路徑裡的 `<`、可寫模式不改頁面、插入點不齊就不插） |
 | `test_hot_reload.py` | 熱重啟重讀 `.env`：解析規則與工作區那一行跟 `start.sh` 實跑對帳、預覽的判準（不起服務）、咽喉層的放行條件、重啟函式失敗時還原、起真的服務一路改 `.env` 按重啟。`HOT_RELOAD_ONLY=unit`／`service` 只跑不起服務／起服務的部分 |
 | `test_batch_read.py` | `read_file(files=)` 的 fork 包裝：上游原版大檔排第一也不切（排序拿掉的前提）、照原順序、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、被切時補從哪一行接著讀 |
+| `test_fork_stats.py` | `fork_stats.py` 的兩支工具：手算的計數與鍵 × 組的表、目錄展開的跳過與截斷、正規式限制每一條各自擋、起服務驗唯讀有／可寫沒有、範圍外與 symlink 不算、活動紀錄 |
 | `test_review_mask.py` | `tools/review_mask.py` 與 `prep_review.py mask`：每條遮罩式的自測樣本、手算的命中次數、遮完兩道驗證各自會抓到問題且刪檔、報告不印值、輸出路徑越界一個檔都不寫、命令列結束碼 |
 | `test_prep_review.py` | `tools/prep_review.py`：提示檔的路徑怎麼抽、五段檢查各自會不通過、服務與設定不一致的四種樣子（用假服務）、分批清單每批守不守上限（用另一種寫法重算） |
 
