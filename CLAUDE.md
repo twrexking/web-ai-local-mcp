@@ -12,7 +12,7 @@
    四欄位不可省：做了什麼／為什麼／驗證結果／待辦）。
    **一律用 `todo devlog --title '<標題>'`（內容從 stdin）附加，不要手寫附加**——
    工具在附加當下用檔案鎖配號；寫完會順手 harvest，把內容裡的 `- [ ]` 收進活清單 `WIP.md`。
-3. **fork 加的邏輯放 `fork_layer.py`（及 `read_guard.py`；fork 自己的工具本體放 `fork_stats.py`）**，`server.py` 只留兩個接點，合併上游才便宜。
+3. **fork 加的邏輯放 `fork_layer.py`（及 `read_guard.py`；fork 自己的工具本體放 `fork_stats.py`、`fork_git.py`）**，`server.py` 只留兩個接點，合併上游才便宜。
 4. **合併上游**：先跑 `tools/upstream_check.py`（只讀），照 FORK-NOTES「從上游合併」節合，合完 `tests/run-all.sh` 全綠。
 5. **提交**：個人 repo，改完可以直接 commit。推送只推 `origin`；`upstream` 的 push 停用，不送 PR 回上游。
 6. **plan-log 門檻**：會改唯讀名單、讀檔允許清單、咽喉層（`read_guard.py`）或新增工具的，先寫 `docs/plan-log/`。

@@ -47,6 +47,7 @@ from typing import Any, Callable, Mapping, NamedTuple
 from mcp.types import TextContent
 from starlette.responses import HTMLResponse, JSONResponse
 
+import fork_git
 import fork_stats
 import read_guard
 from activity_monitor import is_local_only_request, record_activity
@@ -70,6 +71,9 @@ READ_ONLY = _resolve_read_only()
 # The read allowlist is a boundary only in read-only mode. With run_command available any list could be
 # bypassed, so read-write mode does not pretend to enforce it (the startup banner says so).
 READ_GUARD_ACTIVE = READ_ONLY and READ_ROOTS is not None
+# git_file_history in a repository only partly inside the allowlist (2026-12-11, user decision "B"): off unless .env
+# says MCP_GIT_PARTIAL_REPOS=1 (or true / yes / on). Commit subjects can mention things outside the allowlist.
+GIT_PARTIAL_REPOS = os.environ.get("MCP_GIT_PARTIAL_REPOS", "").strip().lower() in {"1", "true", "yes", "on"}
 
 # Tools that may exist in read-only mode. Each one was read before it was listed here: it only reads, its
 # file work is covered by the entry checks below and by read_guard, and it starts no process other than the
@@ -97,6 +101,9 @@ READ_ONLY_TOOLS = frozenset(
         # and every file found inside a folder again; they start no process.
         "file_stats",
         "count_keys",
+        # fork_git.py (2026-12-11): dates and subjects of the commits that touched one file. Runs git with the one
+        # command line read_guard knows (git_history_argv); partly opened repositories only with MCP_GIT_PARTIAL_REPOS=1
+        "git_file_history",
     }
 )
 # Annotated read-only upstream, read here, and left out on purpose. Listing a name here only silences the
@@ -467,7 +474,7 @@ def plan_reload() -> ReloadPlan:
 
 # Upstream's syntax check before a hot restart (server.py, activity_restart_server) lists its own modules. A typo in
 # one of ours would pass it, and the re-executed process would die at import with the tunnel still pointing at it.
-FORK_MODULES = ("fork_layer.py", "read_guard.py", "fork_stats.py")
+FORK_MODULES = ("fork_layer.py", "read_guard.py", "fork_stats.py", "fork_git.py")
 
 
 def fork_syntax_problem() -> str | None:
@@ -558,6 +565,8 @@ def read_only_instructions() -> str:
         "To measure files (bytes, characters, lines, optionally without front matter; many files or whole "
         "folders, with a total) use `file_stats`; to count which keys (ids, terms) occur in which group of "
         "paths, as one cross table, use `count_keys` instead of tallying search results yourself. "
+        "To see when and why one file changed, use `git_file_history(path)` (commit dates and subjects only; "
+        "`search=` lists the commits that changed how often a string occurs). "
         "Never state that you changed anything on the user's machine. Deliver plans, reviews and proposed "
         "edits as text, written so the user can hand them to a local agent to carry out. "
         "If a path is refused as outside the allowed range, do not retry with another path or another tool: "
@@ -969,8 +978,11 @@ def before_serving(server: Any) -> None:
         for root in READ_ROOTS:
             wide = root == home or root in home.parents
             _say(f"  {root}" + ("   <-- WARNING: this covers your whole home directory or more" if wide else ""))
+        _say("Git file history: " + ("whole repositories, and partly opened ones (MCP_GIT_PARTIAL_REPOS=1; commit "
+                                     "subjects may mention unopened content)" if GIT_PARTIAL_REPOS else
+                                     "repositories wholly inside the allowlist only (MCP_GIT_PARTIAL_REPOS is off)"))
         read_guard.install(is_within_read_roots, BASE_DIR, restart_argv=_restart_argv if _reload_ready else None,
-                           restart_allowed=_restart_exec_allowed)
+                           restart_allowed=_restart_exec_allowed, git_partial=GIT_PARTIAL_REPOS)
     elif READ_ROOTS is None:
         _say("Read allowlist: OFF (MCP_READ_ROOTS=*), any readable path is served")
     else:
@@ -1386,8 +1398,28 @@ def _install_stats_tools(ns: dict[str, Any]) -> None:
         quantifiers only on a single character or class, at most 4 of them, no back references."""
         return await asyncio.to_thread(count_keys_sync, groups, keys, pattern, case_sensitive)
 
+    def git_history_sync(path: str, max_count: int, search: str) -> str:
+        try:
+            target = resolve(str(path))
+        except Exception as exc:  # noqa: BLE001
+            return f"路徑不對：{path}（{exc.__class__.__name__}）"
+        denied = read_denied(target, "git_file_history")
+        if denied:
+            return denied
+        text = fork_git.history(target, max_count, search, GIT_PARTIAL_REPOS, read_visible)
+        record("git_file_history", str(target), text.splitlines()[0][:120] if text else "")
+        return text
+
+    async def git_file_history(path: str, max_count: int = 20, search: str = "") -> str:
+        """Dates and subjects of the commits that touched ONE file inside the allowed folders (newest first, up to 50).
+        `search` (optional, up to 100 characters, literal) keeps only the commits that changed how many times that
+        string occurs in the file (git log -S). No diffs, no other files, no file contents. Repositories that are only
+        partly opened need the user to enable MCP_GIT_PARTIAL_REPOS; if refused, tell the user instead of retrying."""
+        return await asyncio.to_thread(git_history_sync, path, max_count, search)
+
     server.tool(annotations=annotations)(file_stats)
     server.tool(annotations=annotations)(count_keys)
+    server.tool(annotations=annotations)(git_file_history)
 
 
 def install(ns: dict[str, Any]) -> None:

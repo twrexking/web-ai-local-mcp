@@ -30,7 +30,14 @@ Not covered (documented in docs/FORK-NOTES.md): `os.stat`, `os.readlink` and `Pa
 events, so the existence, size and link target of a path can still be observed. A repository whose own .git
 directory points elsewhere needs local write access to set up; the two cheap cases are refused anyway
 (`commondir`, and `core.worktree` written in .git/config or .git/config.worktree, see _git_reads_elsewhere),
-the rest (alternates, config includes, fsmonitor) is out of scope.
+the rest (alternates, config includes, fsmonitor) is out of scope for those two fixed commands.
+
+Since 2026-12-11 there is one more git shape: the single-file history fork_git.py runs for git_file_history
+(git_history_argv() builds it, _history_name() checks it argument by argument). It is the only git command allowed
+in a repository that is only partly inside the allowlist, and only when install() was given git_partial=True
+(.env MCP_GIT_PARTIAL_REPOS=1). For it the file named after `--` must be a regular file inside the allowlist, and
+the repository must not take objects from elsewhere (alternates, http-alternates, commondir) or have a worktree
+set elsewhere. Plan: docs/plan-log/2026-12-11-單檔git歷史工具.md.
 """
 from __future__ import annotations
 
@@ -66,6 +73,22 @@ _TRUSTED_BIN_DIRS = {"/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"}
 # The exact git command lines get_recent_handoff runs. Anything else (diff --no-index, -C, --git-dir, ...) is
 # refused: git can be made to print arbitrary files, and its output goes straight back to the caller.
 _GIT_ARGV = {("status", "-sb"), ("log", "-n", "5", "--oneline")}
+# git_file_history (fork_git.py): one shape, built by git_history_argv() and checked by _history_name().
+# --literal-pathspecs: `*` or `:(glob)` in the file name stay literal. The two -c: a user or repository config
+# cannot make `log` start gpg or an fsmonitor hook. --no-textconv / --no-ext-diff: -S compares raw blobs and
+# never runs a configured converter.
+# log.follow=false: a user's `[log] follow = true` would list commits under earlier names (outside the allowlist).
+# core.quotePath=false + --name-only: fork_git keeps a commit only when one of the paths it changed IS the file
+# (a pathspec also matches a directory of the same name in older history); the names are never returned.
+# diff.relative=false: a user's `[diff] relative = true` would print names relative to the cwd, so the filter never
+# matches in a subfolder (and, worse, matches a same-named path of another repository). (Review 2026-12-11 F2, F6, R5.)
+GIT_HISTORY_PREFIX = ("--no-pager", "--literal-pathspecs", "-c", "log.showSignature=false", "-c", "core.fsmonitor=false",
+                      "-c", "log.follow=false", "-c", "core.quotePath=false", "-c", "diff.relative=false",
+                      "log", "--no-textconv", "--no-ext-diff", "--no-color", "--name-only",
+                      "--format=%x00%h%x09%ad%x09%s", "--date=short", "-n")
+GIT_HISTORY_MAX = 50
+GIT_SEARCH_MAX = 100
+_GIT_ALTERNATES = (os.path.join("objects", "info", "alternates"), os.path.join("objects", "info", "http-alternates"))
 _GIT_ENV_REDIRECTS = {
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -87,8 +110,133 @@ _SPAWN_EVENTS = {"os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.start
 _MAX_LOGGED = 200
 
 _IN_REQUEST: contextvars.ContextVar[bool] = contextvars.ContextVar("web_ai_local_mcp_in_request", default=False)
+# The one path _read_git_config() is opening right now (it reads a repository's own config to decide whether git
+# would read somewhere else). In a repository only partly inside the allowlist that file is outside it, and the
+# hook would refuse the check itself. Set for exactly that open, on this context only.
+_CONFIG_READ: contextvars.ContextVar[str | None] = contextvars.ContextVar("web_ai_local_mcp_config_read", default=None)
 _installed = False
 _logged = 0
+
+
+def looks_like_git_dir(d: str) -> bool:
+    """Roughly what git requires of a repository directory (HEAD, objects, refs). Used two ways, both conservative:
+    a directory on the way up that looks like one is refused (it might be used as a bare repository), and a `.git`
+    must look like one AND have a valid HEAD (valid_head) or it is refused (git would skip it and walk up)."""
+    return (os.path.isfile(os.path.join(d, "HEAD")) and os.path.isdir(os.path.join(d, "objects"))
+            and os.path.isdir(os.path.join(d, "refs")))
+
+
+_HEAD_OK = re.compile(r"(ref: refs/[^\s]+|[0-9a-f]{40}|[0-9a-f]{64})\s*")
+
+
+def valid_head(git_dir: str) -> bool:
+    """HEAD is a regular file whose content git accepts (review 2026-12-11 R1: an empty HEAD made git skip the .git)."""
+    head = os.path.join(git_dir, "HEAD")
+    if os.path.islink(head):
+        return False
+    text = _read_git_file(head, ("HEAD",))
+    return text is not None and bool(_HEAD_OK.fullmatch(text))
+
+
+# What must physically live inside the .git directory. A symlink here (objects pointing at another repository's
+# store, refs elsewhere) means the history comes from outside even when .git itself is inside the allowlist
+# (review 2026-12-11 R2). Treated like alternates.
+_GIT_OWN_PARTS = ("HEAD", "config", "objects", "refs", "packed-refs", "info", "commondir", "shallow")
+
+
+def history_store_problem(git_dir: str) -> str | None:
+    real_git = os.path.realpath(git_dir)
+    for name in _GIT_OWN_PARTS:
+        part = os.path.join(git_dir, name)
+        if os.path.lexists(part) and os.path.realpath(part) != os.path.join(real_git, name):
+            return f"has {name} pointing elsewhere"
+    return None
+
+
+def history_repo(real_cwd: str) -> tuple[str | None, str]:
+    """The repository git_file_history may run in: (repo_dir, "") or (None, why). Walks up from real_cwd the way git
+    does, but refuses where git's answer would differ from a plain `<dir>/.git`: a directory on the way that is itself
+    a git directory (bare repository, or the cwd is inside a .git), and a `.git` that is not a valid plain directory
+    (git would skip it and use a repository further up). Review 2026-12-11 F3, F4."""
+    cur = real_cwd
+    while True:
+        marker = os.path.join(cur, ".git")
+        if os.path.lexists(marker):
+            if os.path.islink(marker) or not os.path.isdir(marker):
+                return None, ".git is not a plain directory"
+            if not looks_like_git_dir(marker) or not valid_head(marker):
+                return None, ".git is not a valid repository directory"
+            if os.pathsep in os.path.dirname(cur):
+                # GIT_CEILING_DIRECTORIES is a list split on this character; a path containing it cannot be the
+                # ceiling, and git would be free to walk up (review 2026-12-11 R1)
+                return None, "the repository's parent path contains a ':'"
+            return cur, ""
+        if looks_like_git_dir(cur):
+            return None, "the working directory is inside a bare repository or a .git directory"
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None, "not inside a repository"
+        cur = parent
+
+
+def history_env(repo_dir: str) -> dict[str, str]:
+    """Environment entries git_file_history must run with: git may not look above repo_dir (an unexpected answer
+    fails instead of finding an outer repository), and never fetches missing objects (partial clones)."""
+    return {"GIT_CEILING_DIRECTORIES": os.path.dirname(repo_dir), "GIT_NO_LAZY_FETCH": "1"}
+
+
+def history_config_problem(git_dir: str) -> str | None:
+    """Repository settings git_file_history refuses: a partial clone (would fetch from a remote on -S)."""
+    text = _read_git_config(os.path.join(git_dir, "config"))
+    if text is None:
+        return None if not os.path.lexists(os.path.join(git_dir, "config")) else "config cannot be read"
+    # Only the keys, not every mention (a remote URL may contain the word; review R8). A promisor set through an
+    # include is not seen here: GIT_NO_LAZY_FETCH=1 (history_env, required by the guard) is what stops the fetch.
+    if re.search(r"^\s*(partialclone|promisor)\s*=", text, re.IGNORECASE | re.MULTILINE):
+        return "is a partial clone (git would fetch missing objects from a remote)"
+    return history_store_problem(git_dir)
+
+
+def git_history_argv(max_count: int, search: str, name: str) -> list[str]:
+    """The one command line git_file_history may run (argv[0] is "git"; cwd is the file's directory)."""
+    return ["git", *GIT_HISTORY_PREFIX, str(max_count), *([f"-S{search}"] if search else []), "--", name]
+
+
+def search_problem(search: str) -> str | None:
+    if len(search) > GIT_SEARCH_MAX:
+        return f"longer than {GIT_SEARCH_MAX} characters"
+    if any(c in search for c in "\n\r\x00"):
+        return "contains a line break or NUL"
+    return None
+
+
+def name_problem(name: str) -> str | None:
+    if not name or name in (".", "..") or "/" in name or os.sep in name or "\x00" in name:
+        return "not a plain file name in the working directory"
+    # git quotes these even with core.quotePath=false, so --name-only would never print the name as is (review R7)
+    if any(ord(c) < 32 or c in '"\\\x7f' for c in name):
+        return "contains a control character, a double quote or a backslash"
+    return None
+
+
+def _history_name(rest: tuple[str, ...]) -> tuple[str | None, str]:
+    """(file name, "") when `rest` (argv without "git") is exactly the git_file_history shape, else (None, why)."""
+    k = len(GIT_HISTORY_PREFIX)
+    if len(rest) not in (k + 3, k + 4) or rest[:k] != GIT_HISTORY_PREFIX:
+        return None, "git arguments not in the fixed list"
+    count = rest[k]
+    if not re.fullmatch(r"[1-9][0-9]?", count) or int(count) > GIT_HISTORY_MAX:
+        return None, "git log count out of range"
+    if len(rest) == k + 4:
+        search = rest[k + 1]
+        if not search.startswith("-S") or len(search) < 3 or search_problem(search[2:]):
+            return None, "git log -S value not accepted"
+    if rest[-2] != "--":
+        return None, "git log without -- before the file name"
+    bad = name_problem(rest[-1])
+    if bad:
+        return None, f"git log file name {bad}"
+    return rest[-1], ""
 
 
 @contextlib.contextmanager
@@ -118,6 +266,27 @@ def _repo_dir_for(cwd: str) -> tuple[str | None, bool]:
         cur = parent
 
 
+def _read_git_config(cfg: str) -> str | None:
+    """A repository's own config file, read past the hook (only this exact path, only during this call)."""
+    return _read_git_file(cfg, ("config", "config.worktree"))
+
+
+def _read_git_file(path: str, names: tuple[str, ...]) -> str | None:
+    """A small file inside a .git directory (config, HEAD), read past the hook: only this exact path, only during
+    this call, and only when it really is <something>/.git/<name>. The content is only used to decide, never returned."""
+    real = os.path.realpath(path)
+    if os.path.basename(real) not in names or os.path.basename(os.path.dirname(real)) != ".git":
+        return None   # a symlink pointing anywhere else is not read past the hook
+    token = _CONFIG_READ.set(real)
+    try:
+        with open(real, "rb") as fh:
+            return fh.read(1 << 20).decode("utf-8", "replace")
+    except OSError:
+        return None
+    finally:
+        _CONFIG_READ.reset(token)
+
+
 def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str | None:
     """For a .git that is a real directory: does it send git to read somewhere outside the allowlist?
 
@@ -132,10 +301,8 @@ def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str
         cfg = os.path.join(git_dir, name)
         if not os.path.lexists(cfg):
             continue
-        try:
-            with open(cfg, "rb") as fh:
-                text = fh.read(1 << 20).decode("utf-8", "replace")
-        except OSError:
+        text = _read_git_config(cfg)
+        if text is None:
             return f"{name} cannot be read"
         for line in text.splitlines():
             found = _GIT_WORKTREE_KEY.search(line)
@@ -148,7 +315,7 @@ def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str
 
 
 def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tuple[str, ...] | None = None,
-            restart_allowed: Callable[[], bool] | None = None) -> None:
+            restart_allowed: Callable[[], bool] | None = None, git_partial: bool = False) -> None:
     """Install the audit hook. `is_allowed(real_path)` is the allowlist predicate (safety.is_within_read_roots).
 
     `restart_argv` is the exact command line the server was started with (executable first) and
@@ -195,6 +362,8 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             return False, repr(raw)
         real_str = os.path.realpath(text)
         if real_str in _DEVICES:
+            return True, real_str
+        if not listing and real_str == _CONFIG_READ.get():
             return True, real_str
         if is_allowed(real_str):
             return True, real_str
@@ -247,8 +416,11 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
                     if not ok:
                         deny("subprocess.Popen", f"sips path {what}")
             return
+        history: str | None = None
         if rest not in _GIT_ARGV:
-            deny("subprocess.Popen", "git arguments not in the fixed list")
+            history, why = _history_name(rest)
+            if history is None:
+                deny("subprocess.Popen", why)
         env = args[3] if len(args) > 3 and args[3] is not None else os.environ
         redirected = sorted(k for k in _GIT_ENV_REDIRECTS if k in env)
         if redirected:
@@ -257,6 +429,9 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
         if cwd is None:
             deny("subprocess.Popen", "git without a working directory")
         real_cwd = os.path.realpath(os.fsdecode(cwd))  # type: ignore[arg-type]
+        if history is not None:
+            _check_history(real_cwd, history, env, len(rest) == len(GIT_HISTORY_PREFIX) + 4)
+            return
         if not is_allowed(real_cwd):
             deny("subprocess.Popen", f"git cwd {real_cwd}")
         repo_dir, plain = _repo_dir_for(real_cwd)
@@ -270,6 +445,36 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             elsewhere = _git_reads_elsewhere(git_dir, is_allowed)
             if elsewhere:
                 deny("subprocess.Popen", f"git repository {repo_dir} {elsewhere}")
+
+    def _check_history(real_cwd: str, name: str, env: object, has_search: bool) -> None:
+        """git_file_history: the named file must be a regular file inside the allowlist (not a symlink), and the
+        repository either wholly inside the allowlist, or (git_partial) a plain .git that reads nothing elsewhere."""
+        target = os.path.join(real_cwd, name)
+        if os.path.islink(target) or not os.path.isfile(target) or not is_allowed(os.path.realpath(target)):
+            deny("subprocess.Popen", f"git log file {target} is not a regular file inside the allowlist")
+        repo_dir, why = history_repo(real_cwd)
+        if repo_dir is None:
+            deny("subprocess.Popen", f"git log for {target}: {why}")
+        for key, want in history_env(repo_dir).items():  # type: ignore[arg-type]
+            if env.get(key) != want:  # type: ignore[attr-defined]
+                deny("subprocess.Popen", f"git log without {key}={want}")
+        git_dir = os.path.realpath(os.path.join(repo_dir, ".git"))  # type: ignore[arg-type]
+        whole = is_allowed(repo_dir) and is_allowed(git_dir)
+        if not whole and not git_partial:
+            deny("subprocess.Popen", f"git repository {repo_dir} is only partly inside the allowlist (MCP_GIT_PARTIAL_REPOS is off)")
+        if not whole and has_search:
+            # -S answers "did this string's count change" per commit: asked character by character it reads old
+            # versions, which in a partly opened repository are not opened (review 2026-12-11 F1).
+            deny("subprocess.Popen", f"git log -S in {repo_dir}, which is only partly inside the allowlist")
+        bad_config = history_config_problem(git_dir)
+        if bad_config:
+            deny("subprocess.Popen", f"git repository {repo_dir} {bad_config}")
+        for rel in _GIT_ALTERNATES:
+            if os.path.lexists(os.path.join(git_dir, rel)):
+                deny("subprocess.Popen", f"git repository {repo_dir} takes objects from elsewhere ({rel})")
+        elsewhere = _git_reads_elsewhere(git_dir, is_allowed)
+        if elsewhere:
+            deny("subprocess.Popen", f"git repository {repo_dir} {elsewhere}")
 
     def hook(event: str, args: tuple) -> None:
         if event == "open":

@@ -160,6 +160,34 @@ fork 加的邏輯集中在三個自己的檔，上游的檔盡量不動：
 - 範圍：使用者給的每個路徑先過 `read_denied()`（擋下的記 blocked、回覆最後附一次拒絕說明）；展開目錄找到的每個檔再過一次（目錄裡的 symlink 可能指到外面）；最下面還有咽喉層。輸出只有數字、路徑與鍵，不印檔案內容——但鍵本身就是從內容抽出來的，所以範圍外的檔一個字都不能讀到；`test_read_roots.py` 的金絲雀把兩支各打一遍。
 - 每次呼叫記一筆活動紀錄（上游的工具各自記，fork 註冊的不會自動進去）。
 
+## git_file_history：單一檔案的提交日期與標題（2026-12-11）
+
+計畫在 `docs/plan-log/2026-12-11-單檔git歷史工具.md`。只在唯讀模式註冊；本體在 `fork_git.py`，命令列的形狀與檢查在 `read_guard.py`（`git_history_argv()`、`_history_name()`、`_check_history()`）。
+
+- `git_file_history(path, max_count=20, search="")`：回「短雜湊、日期、標題」，最多 50 筆；`search` 只列這個字串出現次數有變的提交（`git log -S`，字面比對）。不給 diff、`--stat`、檔案內容。
+- 命令列只有一種：`git --no-pager --literal-pathspecs -c log.showSignature=false -c core.fsmonitor=false log --no-textconv --no-ext-diff --no-color --format=%h%x09%ad%x09%s --date=short -n <N> [-S<字串>] -- <檔名>`，工作目錄是檔案所在目錄、檔名不含斜線。咽喉層逐個參數比對，前綴少一項、多一個參數、筆數超出 1–50、`-S` 帶換行、檔名帶斜線都擋。
+- repo 整個在可讀範圍內：直接可用。**只開放部分檔案的 repo 要 `.env` 設 `MCP_GIT_PARTIAL_REPOS=1`**（預設關；使用者 2026-12-11 選的 B 方案）——提交標題會帶出沒開放的內容（別的檔名、代碼、單號），回覆會附注意。啟動畫面的「Git file history:」那行印現在的狀態。
+- 一律拒絕的 repo：`.git` 不是一般目錄（worktree、submodule、symlink）、有 `commondir`、`core.worktree` 指到範圍外、有 `objects/info/alternates` 或 `http-alternates`（hylib 的 clone 借 `~/git-shared/hylib.git` 的物件，就是這種）。也不查 symlink 檔。
+- 部分開放的 repo，`.git/config` 本身不在可讀範圍內，但咽喉層要讀它才判斷得了 `core.worktree`：`read_guard._read_git_config()` 用 `_CONFIG_READ` 只讓「這一個確切路徑、這一次呼叫」通過（第一版沒有這個，開關開著也一律被擋，測試抓到的）。
+- 兩層各自檢查：工具層（`fork_git.refusal()`）給看得懂的拒絕訊息；咽喉層是最後一道。突變確認過拆掉工具層時，所有「提交標題沒外洩」的格子仍綠（只剩拒絕訊息變成 `PermissionError`）。
+- **第一輪對抗審查（2026-12-11）找到六條，全部重現後修掉**，每條一格回歸（`test_fork_git.py` 的 `attacks()`，修補前都紅）：
+  - F1 `search` 可以一字一字問出舊版內容（每次問「這個字串的次數有沒有變」）：**部分開放的 repo 不收 `search`**。整個開放的 repo 照收——`.git` 本身就在可讀範圍內，舊版算已開放。
+  - F2 允許的檔名在歷史上曾是目錄時，pathspec 會比對到整個舊目錄：命令加 `--name-only`，只留「改到的路徑就是這個檔」的提交，路徑本身不輸出。
+  - F3 `.git` 不是有效的版控庫（例如空目錄）時，git 會跳過它、改用外層 repo：`history_repo()` 照 git 的規則判（HEAD、objects、refs），並強制帶 `GIT_CEILING_DIRECTORIES`＝repo 根的上一層，git 不能再往上找。
+  - F4 工作目錄本身是 bare repo（或在 `.git` 裡面）時，git 用的是它：從工作目錄到 repo 根之間有任何一層長得像版控庫就拒絕。
+  - F5 部分 clone 會讓 `log -S` 自動去 remote 抓物件：設定裡有 `partialclone`／`promisor` 就拒絕，另外強制帶 `GIT_NO_LAZY_FETCH=1`。
+  - F6 家目錄設 `log.follow=true` 會列出改名前舊路徑的提交：前綴加 `-c log.follow=false`（F2 的過濾也擋得住）。
+  - F3、F4 各有兩道防線（判定＋ceiling、判定＋路徑過濾），測試要求的是「明確拒絕」，所以單拆判定也會紅。
+- **第二輪對抗審查（審第一輪的修正）找到八條**，重現後修掉五條、補測試三條：
+  - R1 上層路徑含冒號時 `GIT_CEILING_DIRECTORIES` 被切開（它是冒號分隔的清單；Finder 把名字含「/」的資料夾存成「:」），加上空的 HEAD 讓 git 判 `.git` 無效、往上找：repo 上層路徑含冒號就拒絕；`.git/HEAD` 要是一般檔、內容是 `ref: refs/…` 或完整雜湊。兩個條件各一格測試。
+  - R2 `.git` 在範圍內、但 `.git/objects` 是指到範圍外的 symlink，`search` 照樣能探舊版內容：`.git` 底下的 HEAD、config、objects、refs、packed-refs、info、commondir、shallow 任何一個解開後不在 `.git` 裡就拒絕（比照 alternates）。
+  - R5 家目錄設 `diff.relative=true` 時，子目錄的檔一律 0 筆（路徑變成相對工作目錄、過濾比不到）：前綴加 `-c diff.relative=false`。
+  - R6 解衝突的合併提交（merge）不列（`--name-only` 對 merge 不印路徑）：回覆說明寫明。
+  - R7 檔名含控制字元、`"`、`\` 時 git 照樣加引號、過濾比不到：明確拒絕這種檔名。
+  - R8 只要 config 裡出現 promisor 這個字（例如 remote 網址）就被當成部分 clone：改成只認設定鍵。include 進來的 promisor 設定看不到，由咽喉層強制的 `GIT_NO_LAZY_FETCH=1` 擋（git 2.54 實測會直接報錯、不連網）。
+  - R4 測試盲點：咽喉層單獨擋的格子補齊（F3、F4、F5、R2 的形狀繞過工具層直打；環境值由測試寫死，不借受測的 `history_env()` 算）。
+  - 留著的雙重防線：拿掉 `-c log.follow=false` 測試仍綠，因為路徑過濾也擋得住改名前的提交（刻意保留兩道）。
+
 ## 工作區直接指到一個 repo 時也會提醒讀規則（2026-12-07）
 
 上游的設計是 `LOCAL_MCP_WORKSPACE` 指到放很多專案的母目錄，所以判「哪個是專案根」時把工作區自己排除在外。
@@ -344,7 +372,7 @@ POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` �
 ## 測試
 
 ```bash
-tests/run-all.sh                                  # 十支一起跑，約兩分半
+tests/run-all.sh                                  # 十一支一起跑，約三分鐘
 PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 worktree 裡跑
 ```
 
@@ -358,6 +386,7 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 | `test_hot_reload.py` | 熱重啟重讀 `.env`：解析規則與工作區那一行跟 `start.sh` 實跑對帳、預覽的判準（不起服務）、咽喉層的放行條件、重啟函式失敗時還原、起真的服務一路改 `.env` 按重啟。`HOT_RELOAD_ONLY=unit`／`service` 只跑不起服務／起服務的部分 |
 | `test_batch_read.py` | `read_file(files=)` 的 fork 包裝：上游原版大檔排第一也不切（排序拿掉的前提）、照原順序、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、被切時補從哪一行接著讀 |
 | `test_fork_stats.py` | `fork_stats.py` 的兩支工具：手算的計數與鍵 × 組的表、目錄展開的跳過與截斷、正規式限制每一條各自擋、起服務驗唯讀有／可寫沒有、範圍外與 symlink 不算、活動紀錄 |
+| `test_fork_git.py` | `git_file_history`：咽喉層在子行程裡繞過工具層、每個參數各改壞一次；起服務打整個開放、部分開放（開關關／開）、壞形狀的 repo、萬用字元檔名、symlink、範圍外；活動紀錄與啟動畫面 |
 | `test_review_mask.py` | `tools/review_mask.py` 與 `prep_review.py mask`：每條遮罩式的自測樣本、手算的命中次數、遮完兩道驗證各自會抓到問題且刪檔、報告不印值、輸出路徑越界一個檔都不寫、命令列結束碼 |
 | `test_prep_review.py` | `tools/prep_review.py`：提示檔的路徑怎麼抽、五段檢查各自會不通過、服務與設定不一致的四種樣子（用假服務）、分批清單每批守不守上限（用另一種寫法重算） |
 

@@ -52,7 +52,7 @@ CONTENT = ("FILE", "DEEP", "SKILL", "GUIDE", "MEM", "BRAIN", "HANDOFF")  # 檔�
 NAMES = ("GITMSG", "GITNAME", "OUTERMSG", "OUTERNAME")                 # 版控庫的提交訊息與未追蹤檔名
 # 唯讀模式該註冊的工具，測試自己列一份（不讀 fork_layer 的名單）。
 # fork 自己註冊的兩支（fork_stats.py，2026-12-11）不在 server.py 的語法樹裡，下面那格另外算
-FORK_TOOLS = {"file_stats", "count_keys"}
+FORK_TOOLS = {"file_stats", "count_keys", "git_file_history"}
 READ_ONLY_EXPECTED = {"list_files", "read_file", "read_image", "search_files", "skills", "read_project_memory",
                       "read_handoff"} | FORK_TOOLS
 IO_CALLS = {"open", "read_text", "read_bytes", "iterdir", "glob", "rglob", "walk", "listdir", "scandir", "run", "Popen",
@@ -320,6 +320,12 @@ class Layout:
              {"groups": {"out": [str(o)], "ws": [str(w)], "link": [str(w / "link_dir"), str(w / "link_file.txt"),
                                                                    str(w / ".." / "outside" / "secret.txt")]},
               "pattern": "CANARY-[A-Za-z0-9_]+-[A-Za-z0-9]+"}),
+            # git_file_history（2026-12-11）：工作區位在外層版控庫裡＝部分開放的 repo，預設開關關著要拒絕；
+            # 外層追蹤的檔、家目錄 .claude 版控庫的檔不在範圍內；提交訊息的金絲雀都不能出現
+            ("git_file_history 工作區的檔（工作區在外層版控庫裡）", "git_file_history", {"path": str(w / "ok.txt")}),
+            ("git_file_history 外層版控庫追蹤的檔", "git_file_history", {"path": str(self.outer / "tracked.txt")}),
+            ("git_file_history 家目錄 .claude 的規則檔", "git_file_history", {"path": str(h / ".claude" / "CLAUDE.md")}),
+            ("git_file_history 工作區裡指到外面的 symlink 檔", "git_file_history", {"path": str(w / "link_file.txt")}),
             ("count_keys 字面鍵、家目錄的 skill 與規則檔", "count_keys",
              {"groups": {"home": ["~/.claude/skills/outskill/SKILL.md", str(h / ".claude" / "CLAUDE.md")]},
               "keys": ["CANARY"]}),
@@ -645,7 +651,7 @@ def ast_check(lay: Layout) -> None:
                        cwd=lay.code, env=lay.env(None, None), capture_output=True, text=True, timeout=60)
     registered = set(json.loads(r.stdout.strip().splitlines()[-1])) if r.returncode == 0 and r.stdout.strip() else set()
     check(registered == READ_ONLY_EXPECTED and registered - FORK_TOOLS <= seen_read_only,
-          "語法樹（輔助）：實際註冊的就是已審的九個，上游那七個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的；fork 的兩支由 install() 註冊）",
+          "語法樹（輔助）：實際註冊的就是已審的十個，上游那七個都是語法樹看得到、標成唯讀的工具（沒有用別的方式註冊的；fork 的三支由 install() 註冊）",
           f"多 {sorted(registered - READ_ONLY_EXPECTED)}；少 {sorted(READ_ONLY_EXPECTED - registered)}；"
           f"語法樹看不到 {sorted(registered - FORK_TOOLS - seen_read_only)}")
 
