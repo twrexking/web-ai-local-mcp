@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """prep_review.py — 把提示檔交給網頁 AI 之前，先確認它要讀的都讀得到、不該讀的讀不到、執行中的服務用的是同一份設定。
-寫入：不寫任何檔、不改 .env、不重啟服務；只讀 .env、提示檔、被點名的檔，與本機服務的 /health、/activity/events。
+寫入：check／batch 不寫任何檔、不改 .env、不重啟服務；只讀 .env、提示檔、被點名的檔，與本機服務的 /health、/activity/events。
+      mask 只寫 --out 指定的目錄底下（遮罩副本），不動來源檔。
 
 用法（在這個 repo 用自己的 .venv 跑）：
     .venv/bin/python tools/prep_review.py check <提示檔> [--deny <路徑>]…      送出前的檢查
     .venv/bin/python tools/prep_review.py batch <檔或目錄>… [--from <清單檔>]   產生分批好的讀檔清單
+    .venv/bin/python tools/prep_review.py mask --out <目錄> <來源>[=<輸出>]…   附件的遮罩副本（判準在 tools/review_mask.py）
 
 為什麼有這支：2026-12-09 一輪審查的第一回合，提示檔點名的檔全部被擋——.env 已經改好，但執行中的服務還沒重啟。
 改 .env、寫提示檔、按重啟是三件分開做的事，這支在送出前把三件對一次。
@@ -443,7 +445,69 @@ def build_parser() -> argparse.ArgumentParser:
 結束碼：0 有產出；2 沒有輸入或有路徑不存在。""")
     p.add_argument("paths", nargs="*", metavar="<檔或目錄>", help="要給網頁 AI 讀的檔或目錄")
     p.add_argument("--from", dest="from_file", metavar="<清單檔>", help="一行一個路徑的清單檔（# 開頭的行不算）")
+
+    p = sub.add_parser("mask", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                       help="把要當附件的檔做成遮罩副本（只寫 --out 底下）",
+                       description="""mask — 把要交給網頁 AI 的附件做成遮罩副本。寫入：只寫 --out 底下，來源檔不動。
+
+遮什麼、怎麼驗：tools/review_mask.py 的檔頭。簡單說：遮形狀（token、email、IP、證號、手機、長數字、長 hex、帳密鍵值…），
+寫完讀回來再遮一次必須不變、遮之前抓到的原值在輸出裡必須 0 次；任一道不過，那個檔就刪掉不留。報告不印值。
+姓名、地址、主機名、內網網域沒有固定形狀，遮不到：送出前自己看過，或用 check 限制讀取範圍。
+
+來源給法：<來源>=<輸出相對路徑>，或只給 <來源>（輸出用檔名）；--from 清單檔一行「來源<TAB>輸出相對路徑」（# 開頭不算）。
+來源要是 UTF-8 文字檔；輸出路徑要在 --out 底下（不收絕對路徑與 ..）。有任何來源讀不了或路徑不對，一個檔都不寫。
+
+結束碼：0 全部寫出且驗證通過；1 有檔沒通過驗證（已刪掉）；2 參數、來源或路徑有錯（什麼都沒寫）。""")
+    p.add_argument("items", nargs="*", metavar="<來源>[=<輸出>]", help="要遮的檔；=後面是輸出目錄底下的相對路徑")
+    p.add_argument("--out", required=True, metavar="<目錄>", help="遮罩副本寫到這裡（不存在就建）")
+    p.add_argument("--from", dest="from_file", metavar="<清單檔>", help="一行「來源<TAB>輸出相對路徑」的清單檔")
     return ap
+
+
+def cmd_mask(args: argparse.Namespace) -> int:
+    import review_mask
+    pairs: list[tuple[str, str]] = []
+    for item in args.items:
+        src, sep, rel = item.partition("=")
+        pairs.append((src, rel if sep else Path(src).name))
+    if args.from_file:
+        try:
+            listing = Path(args.from_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            _err(f"清單檔讀不了：{args.from_file}（{exc.__class__.__name__}）")
+            return 2
+        for n, line in enumerate(listing.splitlines(), 1):
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            src, tab, rel = line.partition("\t")
+            if not tab or not src.strip() or not rel.strip():
+                _err(f"清單檔第 {n} 行要是「來源<TAB>輸出相對路徑」")
+                return 2
+            pairs.append((src.strip(), rel.strip()))
+    if not pairs:
+        _err("沒有要遮的檔（給 <來源> 或 --from）。")
+        return 2
+    items: list[tuple[str, str]] = []
+    sources: dict[str, Path] = {}
+    bad = []
+    for src, rel in pairs:
+        path = Path(src).expanduser()
+        try:
+            items.append((rel, path.read_bytes().decode("utf-8")))
+            sources[rel] = path
+        except OSError as exc:
+            bad.append(f"來源讀不了：{src}（{exc.__class__.__name__}）")
+        except UnicodeDecodeError:
+            bad.append(f"來源不是 UTF-8 文字檔：{src}")
+    if bad:
+        for b in bad:
+            _err(b)
+        return 2
+    report = review_mask.mask_and_write(Path(args.out).expanduser(), items, sources)
+    print("\n".join(report.lines_out()))
+    if report.errors:
+        return 2
+    return 0 if report.clean else 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -453,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
             _err("--timeout 要大於 0。")
             return 2
         return cmd_check(args)
+    if args.cmd == "mask":
+        return cmd_mask(args)
     return cmd_batch(args)
 
 

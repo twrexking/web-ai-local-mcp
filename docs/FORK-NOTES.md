@@ -226,6 +226,22 @@ fork 改成：工作區自己有 `.git` 或規則檔時，它就是專案根。�
 
 沒做的：提示檔裡帶空白的路徑抓不到；`batch` 不檢查範圍（寫好提示檔再用 `check`）。
 
+### 附件的遮罩副本：`prep_review.py mask`（2026-12-11）
+
+讀取範圍以外的東西（對話統計、dev-log 節錄、教訓索引）要給網頁 AI 看時，先做成遮罩副本放進送件匣，再把送件匣列進範圍。
+判準、自測與遮完的驗證在 `tools/review_mask.py`，一份；自己組內容的腳本直接 import 它的 `mask_and_write()`，不要再複製遮罩式。
+
+```bash
+.venv/bin/python tools/prep_review.py mask --out <目錄> <來源>[=<輸出相對路徑>]… [--from <清單檔>]   # 0 通過／1 有檔沒過（已刪）／2 參數或來源有錯（沒寫）
+```
+
+- 遮的是形狀：私鑰、常見 token 前綴、Bearer、MCP 密鑰路徑、隧道網址、網址帳密、email、IPv4、證號、手機、十位以上數字、32 位以上 hex、帳密鍵值、命令列帳密。
+  姓名、地址、主機名、內網網域沒有形狀，遮不到。
+- 遮完寫出、讀回來驗兩道：再遮一次必須不變；遮之前抓到的原值在輸出裡 0 次。任一道不過，那個檔刪掉。報告只寫名稱、行號、長度與形狀。
+- 有來源讀不了、不是 UTF-8、輸出路徑越界或重複，一個檔都不寫。
+- 遮罩式的順序有意義：`長hex` 排在 `長數字` 前面。反過來時 hex 裡連續十位數字先被換掉，剩下的片段湊不到 32 位，hex 只遮掉一截，而驗證也看不出來（原值從沒被抓到）。
+  收進來時自測樣本抓到；在 2026-12-10 的附件上重跑，有一行的 40 位 commit SHA 原本就是這樣只遮了中間。
+
 ### 沒有管到的
 
 - 只在唯讀模式有效。可寫模式有 `run_command`，任何清單都繞得過，所以可寫模式不啟用，啟動時會講明。
@@ -318,7 +334,7 @@ POST 的路由另外要求 `Content-Type: application/json`，以及 `Origin` �
 ## 測試
 
 ```bash
-tests/run-all.sh                                  # 八支一起跑，約兩分鐘
+tests/run-all.sh                                  # 九支一起跑，約兩分鐘
 PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 worktree 裡跑
 ```
 
@@ -331,6 +347,7 @@ PYTHON_BIN=<別處的 python> tests/run-all.sh        # 在沒有 .venv 的 work
 | `test_local_only.py` | 監控頁路由的本機限定、唯讀模式下關掉的路由（rollback、checkpoints、watcher、手機檢視）、`LOCAL_MCP_VISION_CMD` 不被執行；唯讀狀態列（資料是不是生效的那一份、不是本機請求拿不到、路徑裡的 `<`、可寫模式不改頁面、插入點不齊就不插） |
 | `test_hot_reload.py` | 熱重啟重讀 `.env`：解析規則與工作區那一行跟 `start.sh` 實跑對帳、預覽的判準（不起服務）、咽喉層的放行條件、重啟函式失敗時還原、起真的服務一路改 `.env` 按重啟。`HOT_RELOAD_ONLY=unit`／`service` 只跑不起服務／起服務的部分 |
 | `test_batch_read.py` | `read_file(files=)` 的 fork 包裝：上游原版大檔排第一也不切（排序拿掉的前提）、照原順序、超過 6 個只讀原清單前 6 個並講明、唯讀拒掉一個不會把第 7 個補進來、被切時補從哪一行接著讀 |
+| `test_review_mask.py` | `tools/review_mask.py` 與 `prep_review.py mask`：每條遮罩式的自測樣本、手算的命中次數、遮完兩道驗證各自會抓到問題且刪檔、報告不印值、輸出路徑越界一個檔都不寫、命令列結束碼 |
 | `test_prep_review.py` | `tools/prep_review.py`：提示檔的路徑怎麼抽、五段檢查各自會不通過、服務與設定不一致的四種樣子（用假服務）、分批清單每批守不守上限（用另一種寫法重算） |
 
 都在暫存副本上起真的服務、用 MCP 用戶端連進去，不碰這裡的密鑰與設定。
