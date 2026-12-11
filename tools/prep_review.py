@@ -40,7 +40,7 @@ _SECTION_HEAD = re.compile(r"^\s*【")
 SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules"}
 
 # 分批的數字跟 gemini-review 的提示模板同一套（2026-12-09 實測一輪零截斷）：
-BATCH_MAX_FILES = 6            # batch_read_files 一次最多幾個
+BATCH_MAX_FILES = 6            # read_file(files=[...]) 一次最多幾個（上游 v2.0 前叫 batch_read_files）
 BATCH_MAX_BYTES = 50 * 1024    # 一批回傳的估計位元組數上限（工具預設總預算 64 KB，留餘量）
 LARGE_FILE_BYTES = 20 * 1024   # 超過就單獨讀，不進批次
 ONE_CALL_BYTES = 64 * 1024     # 超過就一次讀不完，要分段
@@ -390,17 +390,17 @@ def cmd_batch(args: argparse.Namespace) -> int:
         (large if size > LARGE_FILE_BYTES else small).append((path, size, lines, est))
     batches = pack(small)
 
-    print(f"# {len(small) + len(large)} 個文字檔：{len(batches)} 批 batch_read_files、{len(large)} 個大檔單獨讀"
+    print(f"# {len(small) + len(large)} 個文字檔：{len(batches)} 批 read_file(files=[...])、{len(large)} 個大檔單獨讀"
           + (f"；另有 {len(skipped)} 個二進位檔沒列" if skipped else ""))
     print("# 下面可以直接貼進提示檔；括號裡是檔案大小，批次那行的數字是工具回傳時的估計（每行多一個行號）。\n")
     for index, batch in enumerate(batches, start=1):
         total = sum(e[3] for e in batch)
-        print(f"第 {index} 批（batch_read_files，{len(batch)} 個，回傳約 {_kb(total)}）：" + "、".join(str(e[0]) for e in batch))
+        print(f"第 {index} 批（read_file(files=[...])，{len(batch)} 個，回傳約 {_kb(total)}）：" + "、".join(str(e[0]) for e in batch))
     if large:
         print("大檔（各自讀）：")
         for path, size, lines, est in sorted(large, key=lambda e: e[1]):
             outline = bool(code_outline.detect_language(path))    # 不支援的副檔名回空字串
-            how = "先 get_file_outline 看結構，再用 read_file 的 start_line／end_line 讀需要的段" if outline \
+            how = "先 read_file(mode=\"outline\") 看結構，再用 read_file 的 start_line／end_line 讀需要的段" if outline \
                 else "先 search_files 找關鍵段落，再用 read_file 的 start_line／end_line 讀"
             whole = "，可以整份 read_file" if est <= ONE_CALL_BYTES else "，要分段"
             print(f"- {path}（{_kb(size)}、{lines} 行{whole}）：{how}")
@@ -439,7 +439,7 @@ def build_parser() -> argparse.ArgumentParser:
                        description=f"""batch — 把一串檔案排成可以貼進提示檔的讀檔清單。寫入：唯讀，結果印在標準輸出。
 
 規則：{LARGE_FILE_BYTES // 1024} KB 以下的檔裝成批，每批最多 {BATCH_MAX_FILES} 個、工具回傳估計不超過 {BATCH_MAX_BYTES // 1024} KB，批內由小到大；
-      超過 {LARGE_FILE_BYTES // 1024} KB 的單獨讀，看得到大綱的（程式檔、Markdown）先 get_file_outline；
+      超過 {LARGE_FILE_BYTES // 1024} KB 的單獨讀，看得到大綱的（程式檔、Markdown）先 read_file(mode="outline")；
       估計超過 {ONE_CALL_BYTES // 1024} KB 的註明要分段。給目錄會展開成裡面的檔（.git、__pycache__、.venv 不進去），二進位檔不列。
 
 結束碼：0 有產出；2 沒有輸入或有路徑不存在。""")

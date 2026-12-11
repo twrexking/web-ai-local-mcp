@@ -32,6 +32,15 @@ sys.path.insert(0, str(SRC / "tools"))
 _results: list[bool] = []
 
 
+def read_only_tools() -> set[str]:
+    import ast
+    tree = ast.parse((SRC / "fork_layer.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "READ_ONLY_TOOLS" for t in node.targets):
+            return {e.value for e in node.value.args[0].elts}
+    return set()
+
+
 def check(ok: bool, label: str, detail: str = "") -> None:
     _results.append(bool(ok))
     print(("OK  " if ok else "FAIL") + " " + label + (f"  〔{detail}〕" if detail and not ok else ""), flush=True)
@@ -334,9 +343,15 @@ def batches(root: Path) -> None:
     check(all([est(p) for p in g] == sorted(est(p) for p in g) for g in groups), "分批：每批裡面由小到大", str(groups))
     big = {ln.split("（", 1)[0][2:]: ln for ln in lines if ln.startswith("- ")}
     check(set(big) == {str(p.resolve()) for p in (code, notes, dump)}, "大檔：超過 20 KB 的三個各列一次", str(sorted(big)))
-    check("get_file_outline" in big.get(str(code.resolve()), "") and "get_file_outline" in big.get(str(notes.resolve()), "")
-          and "search_files" in big.get(str(dump.resolve()), "") and "get_file_outline" not in big.get(str(dump.resolve()), ""),
+    outline = 'mode="outline"'
+    check(outline in big.get(str(code.resolve()), "") and outline in big.get(str(notes.resolve()), "")
+          and "search_files" in big.get(str(dump.resolve()), "") and outline not in big.get(str(dump.resolve()), ""),
           "大檔：程式檔與 Markdown 先看大綱，其他格式先搜尋", "\n".join(big.values()))
+    # 清單會原樣貼進提示檔給網頁 AI：裡面點名的工具都要是唯讀模式現在真的有的（上游 v2.0 把 batch_read_files／get_file_outline
+    # 併進 read_file 之後，這支照舊印舊名字，2026-12-11 才發現）。名單從 fork_layer.py 的原始碼取，不 import（import 有副作用）。
+    named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", out)) - {"start_line", "end_line"}
+    check(bool(named) and named <= read_only_tools(), "清單點名的工具都在唯讀名單裡（上游改名時這格會紅）",
+          f"不在名單：{sorted(named - read_only_tools())}")
     check("要分段" in big.get(str(dump.resolve()), "") and "可以整份" in big.get(str(code.resolve()), ""), "大檔：估計超過 64 KB 的註明要分段，沒超過的可以整份讀",
           "\n".join(big.values()))
     check("image.bin" in out and "二進位" in out and ".git" not in out and "__pycache__" not in out,
