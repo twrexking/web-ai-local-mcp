@@ -184,7 +184,16 @@ def main() -> int:
             remote = args.ref.split("/", 1)[0]
             git("fetch", remote)
         git("rev-parse", "--verify", "--quiet", f"{args.ref}^{{commit}}")
-        base = git("merge-base", "HEAD", args.ref).stdout.strip()
+        result = git("merge-base", "HEAD", args.ref, check=False)
+        if result.returncode == 1:
+            shallow = git("rev-parse", "--is-shallow-repository").stdout.strip() == "true"
+            advice = ("這是淺層儲存庫，請補齊歷史後再檢查。" if shallow else
+                      "本機不是淺層儲存庫。請用 git reflog show 檢查上游是否改寫歷史，並核對遠端來源。")
+            print(f"HEAD 與 {args.ref} 找不到共同祖先，未比對上游變更。{advice}", file=sys.stderr)
+            return 2
+        if result.returncode:
+            raise GitError(f"merge-base 失敗（{result.returncode}）{result.stderr.strip()[:300]}")
+        base = result.stdout.strip()
         ahead = git("log", "--format=%h %ad %s", "--date=short", f"HEAD..{args.ref}").stdout.splitlines()
         ours = git("rev-list", "--count", f"{args.ref}..HEAD").stdout.strip()
     except GitError as exc:

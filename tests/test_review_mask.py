@@ -37,6 +37,10 @@ def run(*args: str) -> subprocess.CompletedProcess:
 
 
 def judge_units() -> None:
+    js = "addEventListener('scroll', f, {passive: true, once: false}); const o = {passive:false};"
+    check(review_mask.mask_text(js)[0] == js, "事件選項的布林值保留")
+    for key in ("password_hash", "passwd", "passiveToken", "passive", "dbpassive"):
+        check("sample_val" not in review_mask.mask_text(key + ": sample_val}")[0], key + " 仍遮罩")
     check(review_mask.self_test() == [], "自測：每條遮罩式的樣本都對", str(review_mask.self_test()))
     names = [n for n, _, _ in review_mask.PATTERNS]
     check(set(review_mask.SELF_TEST) == set(names), "自測樣本跟遮罩式一一對應（新增一條沒給樣本會紅）")

@@ -48,7 +48,8 @@ PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     # （2026-12-11 收進來時自測樣本抓到；原本兩支腳本的順序相反）
     ("長hex", re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F])"), "<hex>"),
     ("長數字", re.compile(r"(?<![0-9.])[0-9]{10,}(?![0-9])"), "<數字>"),
-    ("帳密鍵值", re.compile(r"(?i)(" + KEY + r"\w*[\"']?\s*[=:：]\s*[\"']?)(?!<)([^\s\"'<>,;)`|]{4,})"), r"\1<遮>"),
+    # 僅略過物件屬性 passive 的布林常值，保留 password_hash、passiveToken 等鍵。
+    ("帳密鍵值", re.compile(r"(?i)(?!(?<!\w)passive\s*:\s*(?:true|false)\s*[,}])(" + KEY + r"\w*[\"']?\s*[=:：]\s*[\"']?)(?!<)([^\s\"'<>,;)`|]{4,})"), r"\1<遮>"),
     ("命令列帳密", re.compile(r"(\s(?:-pw|-P|--password|--pass)[\s=]+)(?!<)([^\s\"'<>`|]{4,})"), r"\1<遮>"),
 ]
 

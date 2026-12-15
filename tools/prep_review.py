@@ -505,6 +505,8 @@ def cmd_mask(args: argparse.Namespace) -> int:
         return 2
     report = review_mask.mask_and_write(Path(args.out).expanduser(), items, sources)
     print("\n".join(report.lines_out()))
+    if any(p.suffix.lower() in {".html", ".htm", ".js", ".mjs"} for p in (*sources.values(), *map(Path, sources))):
+        print("提醒：遮罩可能改壞程式碼。請開啟副本，確認畫面和功能正常。", file=sys.stderr)
     if report.errors:
         return 2
     return 0 if report.clean else 1
