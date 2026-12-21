@@ -395,7 +395,10 @@ def cmd_batch(args: argparse.Namespace) -> int:
     print("# 下面可以直接貼進提示檔；括號裡是檔案大小，批次那行的數字是工具回傳時的估計（每行多一個行號）。\n")
     for index, batch in enumerate(batches, start=1):
         total = sum(e[3] for e in batch)
-        print(f"第 {index} 批（read_file(files=[...])，{len(batch)} 個，回傳約 {_kb(total)}）：" + "、".join(str(e[0]) for e in batch))
+        # 一個檔一行：六個絕對路徑用頓號接成一行是八百多個字元，網頁 AI 要從裡面抽成陣列（2026-12-21 兩場都提）
+        print(f"第 {index} 批（read_file(files=[...])，{len(batch)} 個，回傳約 {_kb(total)}）：")
+        for entry in batch:
+            print(f"  - {entry[0]}")
     if large:
         print("大檔（各自讀）：")
         for path, size, lines, est in sorted(large, key=lambda e: e[1]):

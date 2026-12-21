@@ -187,7 +187,9 @@ def unit(tmp: Path) -> None:
     check(fd.dir_problem(str(good), svc) == "", "收件目錄：一般目錄放行", fd.dir_problem(str(good), svc))
     for raw, label in (("", "空"), ("inbox", "相對路徑"), (str(tmp / "nope"), "不存在"), (str(tmp / "afile"), "不是目錄"),
                        (str(tmp / "link"), "本身是符號連結"), (str(tmp / "link_parent" / "d"), "上層是符號連結"),
-                       (str(tmp / "repo" / ".git" / "x"), "在 .git 裡"), (str(svc), "服務自己的目錄"),
+                       (str(tmp / "repo" / ".git" / "x"), "在 .git 裡"),
+                       # macOS 的磁碟預設不分大小寫：.GIT 指到的就是 .git，realpath 不會把它還原成小寫（2026-12-21 實測）
+                       (str(tmp / "repo" / ".GIT" / "x"), "在 .git 裡（大寫寫法）"), (str(svc), "服務自己的目錄"),
                        (str(svc / "sub"), "服務目錄底下"), (str(tmp), "包住服務的目錄")):
         check(fd.dir_problem(raw, svc) != "", f"收件目錄拒絕：{label}", raw[-40:])
     home = os.path.realpath(os.path.expanduser("~"))

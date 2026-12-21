@@ -78,7 +78,9 @@ def dir_problem(raw: str, base_dir: Path) -> str:
     home = os.path.realpath(os.path.expanduser("~"))
     if real == os.sep or real == home or home.startswith(real.rstrip(os.sep) + os.sep):
         return "它是家目錄或家目錄的上層；請指定一個專門收草稿的子目錄"
-    if ".git" in Path(real).parts:
+    # Case-insensitive: on the default macOS volume ".GIT" names the same directory and realpath() keeps the
+    # spelling it was given (measured 2026-12-21), so an exact ".git" match let "<repo>/.GIT/x" through.
+    if any(part.lower() == ".git" for part in Path(real).parts):
         return "它在版控庫的 .git 裡面"
     base = os.path.realpath(base_dir)
     if real == base or real.startswith(base + os.sep) or base.startswith(real + os.sep):

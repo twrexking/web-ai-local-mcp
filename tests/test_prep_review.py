@@ -315,6 +315,21 @@ def checks(root: Path) -> None:
             pass
 
 
+def batch_groups(out: str) -> list[list[str]]:
+    """分批清單裡每一批的路徑：標題行「第 N 批（…）：」之後連續的「  - 路徑」行（大檔那段是不縮排的「- 」，不算）。"""
+    groups: list[list[str]] = []
+    current: list[str] | None = None
+    for ln in out.splitlines():
+        if re.match(r"^第 \d+ 批", ln):
+            current = []
+            groups.append(current)
+        elif current is not None and ln.startswith("  - "):
+            current.append(ln[4:])
+        else:
+            current = None
+    return groups
+
+
 def batches(root: Path) -> None:
     home = root / "home"
     home.mkdir(exist_ok=True)
@@ -329,8 +344,12 @@ def batches(root: Path) -> None:
     fill(d / "__pycache__" / "x.pyc", 100)
     rc, out = run(home, "batch", str(d))
     lines = out.splitlines()
-    groups = [ln.split("：", 1)[1].split("、") for ln in lines if re.match(r"^第 \d+ 批", ln)]
+    groups = batch_groups(out)
     listed = [p for g in groups for p in g]
+    # 2026-12-21：原本一批的路徑用「、」接成一行，六個絕對路徑就是八百多個字元，網頁 AI 要從一長行裡抽成陣列
+    titles = [ln for ln in lines if re.match(r"^第 \d+ 批", ln)]
+    check(bool(titles) and all(ln.endswith("：") for ln in titles) and "、/" not in out,
+          "分批：一個檔一行（標題行後面不接路徑、路徑之間沒有頓號）", "\n".join(titles)[:400])
 
     def est(p: str) -> int:        # 跟工具不同的寫法重算：讀成文字數行數
         text = Path(p).read_text(encoding="utf-8")
@@ -359,24 +378,24 @@ def batches(root: Path) -> None:
     # 兩個上限各自要有一組「只有它擋得住」的輸入：上面那組兩個上限同時成立，拿掉任何一個結果都不變
     many = [fill(root / "many" / f"m{i}.md", 1000) for i in range(1, 9)]
     rc, out = run(home, "batch", *[str(p) for p in many])
-    sizes = [len(ln.split("：", 1)[1].split("、")) for ln in out.splitlines() if re.match(r"^第 \d+ 批", ln)]
+    sizes = [len(g) for g in batch_groups(out)]
     check(rc == 0 and sizes == [6, 2], "分批：8 個 1 KB（合計遠低於位元組上限）→ 只靠「每批 6 個」切成 6＋2", f"{sizes}\n{out[:300]}")
     heavy = [fill(root / "heavy" / f"h{i}.txt", 19000) for i in range(1, 4)]
     rc, out = run(home, "batch", *[str(p) for p in heavy])
-    sizes = [len(ln.split("：", 1)[1].split("、")) for ln in out.splitlines() if re.match(r"^第 \d+ 批", ln)]
+    sizes = [len(g) for g in batch_groups(out)]
     check(rc == 0 and sizes == [2, 1], "分批：3 個 19 KB（個數遠低於上限）→ 只靠「每批 50 KB」切成 2＋1", f"{sizes}\n{out[:300]}")
     padded = [fill(root / "padded" / f"p{i}.txt", 16000) for i in range(1, 4)]
     raw_total = sum(p.stat().st_size for p in padded)
     rc, out = run(home, "batch", *[str(p) for p in padded])
-    sizes = [len(ln.split("：", 1)[1].split("、")) for ln in out.splitlines() if re.match(r"^第 \d+ 批", ln)]
+    sizes = [len(g) for g in batch_groups(out)]
     check(rc == 0 and raw_total <= 50 * 1024 and sum(est(str(p)) for p in padded) > 50 * 1024 and sizes == [2, 1],
           "分批：3 個 16 KB，檔案合計沒超過 50 KB、加上行號的估計才超過 → 切成 2＋1（算的是回傳的大小，不是檔案大小）",
           f"{sizes} 檔案合計 {raw_total}")
     listing = root / "list.txt"
     listing.write_text(f"# 註解\n{small[0]}\n\n{mid}\n", encoding="utf-8")
     rc, out = run(home, "batch", "--from", str(listing), str(small[1]))
-    got = [ln for ln in out.splitlines() if ln.startswith("第 1 批")]
-    check(rc == 0 and len(got) == 1 and got[0].count("、") == 2, "--from 清單檔：註解與空行不算，跟直接給的合在一起", out[:400])
+    got = batch_groups(out)
+    check(rc == 0 and len(got) == 1 and len(got[0]) == 3, "--from 清單檔：註解與空行不算，跟直接給的合在一起", out[:400])
     rc, out = run(home, "batch", str(d / "沒有.md"))
     check(rc == 2 and "不存在" in out, "給的路徑不存在：exit 2", out[:200])
     rc, out = run(home, "batch")

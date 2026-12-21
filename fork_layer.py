@@ -1579,7 +1579,7 @@ def _install_draft_tool(ns: dict[str, Any]) -> None:
         applied: the user or a local agent reads it later. `name`: a file name only (letters, digits, `_`, `-`, `.`;
         extension .md, .txt, .patch, .diff or .json; up to 100 characters); the service adds a time prefix, so the
         same name twice gives two files. `content`: the text, up to 1 MiB, stored byte for byte. `based_on`
-        (optional): [{"path": "/abs/file", "sha256": "sha256:<hex from read_file>"}] for the files the draft was
+        (optional): [{"path": "/abs/file", "sha256": "sha256:<16 to 64 hex digits, as read_file shows>"}] for the files the draft was
         written against; each is reported as matching, changed or unreadable. For a patch, use unified diff with
         paths relative to the repository root."""
         return await asyncio.to_thread(submit_sync, name, content, based_on)
