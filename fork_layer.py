@@ -667,7 +667,10 @@ _registered_tools: list[str] = []   # filled in before_serving(): what actually 
 
 _UI_STYLE = """<style id="fork-ro-style">
     .menu-section-block:has(.perm-group), #btnMutations, #btnStats, #statsPanel, #btnArtifacts, #artifactsPanel,
-    #btnSwarm, #swarmPanel, #approvalBar, .rollback-btn { display: none !important; }
+    #btnSwarm, #swarmPanel, #approvalBar, .rollback-btn,
+    #btnCheckpoints, #checkpointsPanel, #btnWorkspaceToggle, #btnSettings { display: none !important; }
+    /* two panel buttons are left of upstream's six: share the row instead of leaving a third cell empty */
+    .page-shell > header .panel-toggles { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
     .fork-ro-bar { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; margin: 0 0 12px; padding: 10px 14px;
       background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow-sm);
       font-size: 13px; color: var(--text-secondary); }
@@ -730,7 +733,12 @@ _UI_SCRIPT = """<script id="fork-ro-script">
       if (unreviewed.length) bar.appendChild(more('還沒審過的新工具（沒有開放）', unreviewed));
       if (ignored.length) bar.appendChild(more('被忽略的讀取範圍（不是絕對路徑）', ignored));
       if (meta.draft_dir) bar.appendChild(more('草稿收件目錄（submit_draft 只會在這裡新增檔案）', [meta.draft_dir]));
-      main.insertBefore(bar, main.firstChild);
+      // Upstream v2.1 lays the page out in two columns from 1180px up, with <main> as `display: contents`: a
+      // bar that is a direct child of <main> becomes a grid item with no place and lands under both columns
+      // (seen 2026-12-21). Inside the overview column it is at the top of the left column, and at the top of
+      // the page when the layout is a single column.
+      var host = document.querySelector('.main-overview-col') || main;
+      host.insertBefore(bar, host.firstChild);
     })();
   </script>"""
 

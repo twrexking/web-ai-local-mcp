@@ -246,7 +246,9 @@ def page_meta(page: str) -> dict:
 
 # 唯讀狀態列靠上游頁面的這幾樣；上游改名或拿掉的時候這裡會紅（該藏的藏不掉，或狀態列插不進去）
 UPSTREAM_PAGE_PARTS = ('class="perm-group"', 'class="menu-section-block"', 'id="btnMutations"', 'id="btnStats"', 'id="statsPanel"',
-                       'id="btnArtifacts"', 'id="artifactsPanel"', 'id="btnSwarm"', 'id="swarmPanel"', 'id="approvalBar"', "<main>")
+                       'id="btnArtifacts"', 'id="artifactsPanel"', 'id="btnSwarm"', 'id="swarmPanel"', 'id="approvalBar"', "<main>",
+                       'id="btnCheckpoints"', 'id="checkpointsPanel"', 'id="btnWorkspaceToggle"', 'id="btnSettings"',
+                       'class="main-overview-col"')
 
 
 def readonly_ui(code: Path, ws: Path, base_dir: Path) -> None:
@@ -272,10 +274,14 @@ def readonly_ui(code: Path, ws: Path, base_dir: Path) -> None:
     ours = re.search(r'<style id="fork-ro-style">(.*?)</style>', page, re.S)      # 只看 fork 加的那一段，上游的樣式裡也有這些選擇器
     rule = (ours.group(1).split("{", 1)[0] if ours else "")
     want_hidden = (".menu-section-block:has(.perm-group)", "#btnMutations", "#btnStats", "#statsPanel", "#btnArtifacts", "#artifactsPanel",
-                   "#btnSwarm", "#swarmPanel", "#approvalBar", ".rollback-btn")
+                   "#btnSwarm", "#swarmPanel", "#approvalBar", ".rollback-btn",
+                   "#btnCheckpoints", "#checkpointsPanel", "#btnWorkspaceToggle", "#btnSettings")
     not_hidden = [sel for sel in want_hidden if sel not in [part.strip() for part in rule.split(",")]]
     check(bool(ours) and not not_hidden and "display: none" in ours.group(1),
           "唯讀：fork 的樣式藏掉權限鎖、改動篩選、三個寫入用的面板、高危確認與撤銷按鈕", "沒藏到：" + "、".join(not_hidden))
+    script = re.search(r'<script id="fork-ro-script">(.*?)</script>', page, re.S)
+    check(bool(script) and "querySelector('.main-overview-col')" in script.group(1) and "host.insertBefore(bar" in script.group(1),
+          "唯讀：狀態列插在概覽欄最上面（寬螢幕兩欄版面下，直接放在 <main> 底下會掉到兩欄下方）")
     status, text = request(port, "GET", "/activity/events")
     try:
         body = json.loads(text)
