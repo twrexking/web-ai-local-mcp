@@ -231,6 +231,10 @@ fork_tunnel_rate_limited() {
 # [fork-fn-end]
 UNREVIEWED_N="$(fork_health_count "$HEALTH_JSON" unreviewed_tools)"
 IGNORED_ROOTS_N="$(fork_health_count "$HEALTH_JSON" ignored_roots)"
+# 草稿收件（submit_draft）：on＝開著、refused＝MCP_DRAFT_DIR 有設但目錄沒通過檢查、其餘＝沒設
+DRAFT_STATE="$(printf '%s' "$HEALTH_JSON" | "$PYTHON_BIN" -c 'import json,sys
+d = json.load(sys.stdin)
+print("on" if d.get("draft_intake") is True else ("refused" if d.get("draft_refused") is True else "off"))' 2>/dev/null || true)"
 # [fork] 這個 fork 的服務一定會回存取模式。讀不到＝跑起來的不是 fork 的版本（fork_layer 的兩個接點在合併時掉了），
 # 那就是沒有唯讀保護的上游版，不把它開到外面。
 if [ -z "${ACCESS_MODE}" ]; then
@@ -281,6 +285,11 @@ echo "  $FULL_MCP_URL"
 echo ""
 echo "🔒 存取模式：${ACCESS_MODE:-unknown}（read-only＝沒有寫檔、跑命令、寫記憶的工具；要開放請在 .env 設 MCP_READ_ONLY=0 後重啟）"
 echo "📂 可讀範圍：${READ_ROOTS_N:-unknown} 個根（工作區加上 .env 的 MCP_READ_ROOTS；清單印在 mcp-server.log 開頭）"
+if [ "$DRAFT_STATE" = "on" ]; then
+  echo "📥 草稿收件：開（網頁 AI 可用 submit_draft 在 MCP_DRAFT_DIR 那個目錄新增文字檔，不覆蓋、不套用；目錄印在 mcp-server.log 開頭）"
+elif [ "$DRAFT_STATE" = "refused" ]; then
+  echo "⚠️  MCP_DRAFT_DIR 有設，但草稿收件沒開（原因：grep 'Draft intake' mcp-server.log）"
+fi
 if [ "$UNREVIEWED_N" != "0" ]; then
   echo "⚠️  上游有 ${UNREVIEWED_N} 個標成唯讀的新工具還沒審過，唯讀模式沒有開放（名單：grep 'NEW tool' mcp-server.log）"
 fi

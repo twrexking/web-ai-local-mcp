@@ -44,12 +44,14 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, NamedTuple
 
-from mcp.types import TextContent
+from mcp.types import TextContent, ToolAnnotations
 from starlette.responses import HTMLResponse, JSONResponse
 
+import fork_draft
 import fork_git
 import fork_stats
 import read_guard
+import secrets_guard
 from activity_monitor import is_local_only_request, record_activity
 from safety import DEFAULT_WORKSPACE, READ_ROOTS, READ_ROOTS_IGNORED, _build_read_roots, is_within_read_roots
 
@@ -74,6 +76,44 @@ READ_GUARD_ACTIVE = READ_ONLY and READ_ROOTS is not None
 # git_file_history in a repository only partly inside the allowlist (2026-12-11, user decision "B"): off unless .env
 # says MCP_GIT_PARTIAL_REPOS=1 (or true / yes / on). Commit subjects can mention things outside the allowlist.
 GIT_PARTIAL_REPOS = os.environ.get("MCP_GIT_PARTIAL_REPOS", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def draft_for(env: Mapping[str, str], read_only: bool, within: Callable[[Path], bool] | None,
+              whole_roots: tuple[Path, ...] = ()) -> fork_draft.DraftDir:
+    """Where submit_draft may write under these settings, or why it is off. `within(path)` is the read allowlist
+    in force (None = unrestricted); `whole_roots` are the workspace and the read roots themselves. One function
+    for the running process and for plan_reload()'s preview."""
+    found = fork_draft.resolve_dir(env, BASE_DIR)
+    if not found.configured or found.path is None:
+        return found
+    if not read_only:
+        return fork_draft.DraftDir(True, None, "只在唯讀模式提供（可寫模式本來就有寫檔工具）")
+    if within is not None and not within(found.path):
+        # Inside the allowlist: the model can read back what it handed in, and read_guard needs no second
+        # notion of "allowed path" for this folder.
+        return fork_draft.DraftDir(True, None, "它不在允許讀取的範圍內（要放在工作區或 MCP_READ_ROOTS 的某個根底下）")
+    real = Path(os.path.realpath(found.path))
+    if any(real == Path(os.path.realpath(r)) for r in whole_roots):
+        # A folder for drafts, not the project itself (review 2026-12-21, F5): with the workspace root as the
+        # draft folder, new files could appear beside the project's own.
+        return fork_draft.DraftDir(True, None, "它就是工作區或某個讀取根本身；請指定底下一個專門收草稿的子目錄")
+    return found
+
+
+# submit_draft (fork_draft.py, 2026-12-21): the one tool in read-only mode that writes, and only one new text file
+# at a time into this folder. Off (not registered) unless MCP_DRAFT_DIR names a folder that passes every check.
+DRAFT = draft_for(os.environ, READ_ONLY, is_within_read_roots if READ_GUARD_ACTIVE else None,
+                  (DEFAULT_WORKSPACE, *(READ_ROOTS or ())))
+DRAFT_ANNOTATIONS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=False,
+                                    open_world_hint=False)
+DRAFT_DESCRIPTION = "另可交一份文字草稿到使用者指定的目錄（不會自動套用）。"
+DRAFT_INSTRUCTIONS = (
+    " One exception to read-only: `submit_draft(name, content, based_on)` stores ONE new plain-text draft (a patch, "
+    "a proposed file, a review, a list of test cases) in a folder the user chose. It never replaces a file and is "
+    "never applied automatically: the user or a local agent decides what to do with it. Use it when the user asks "
+    "you to hand something in; pass `based_on` with the sha256 values `read_file` showed for the files the draft "
+    "relies on; then tell the user the stored file name. Handing in a draft is not changing the project."
+)
 
 # Tools that may exist in read-only mode. Each one was read before it was listed here: it only reads, its
 # file work is covered by the entry checks below and by read_guard, and it starts no process other than the
@@ -428,6 +468,14 @@ def plan_reload() -> ReloadPlan:
         if roots is not None and any(r == home or r in home.parents for r in roots):
             wider.append("範圍涵蓋整個家目錄或更大")
 
+    def _within_new(path: Path) -> bool:
+        return roots is None or any(path == r or r in path.parents for r in roots)
+
+    new_draft = draft_for(new_env, new_read_only, None if (roots is None or not new_read_only) else _within_new,
+                          (workspace, *(roots or ())))
+    if new_draft.path is not None and new_draft.path != DRAFT.path:
+        wider.append(f"會多出一支能寫檔的工具 submit_draft：只在 {new_draft.path} 新增文字檔，不覆蓋、不套用"
+                     + (f"（原本的收件目錄是 {DRAFT.path}）" if DRAFT.path else ""))
     kept_secret = current.get("LOCAL_MCP_SECRETS_FILE", "").strip()
     if kept_secret and new_env.get("LOCAL_MCP_SECRETS_FILE", "").strip() != kept_secret:
         wider.append("LOCAL_MCP_SECRETS_FILE 拿掉或換了：原本那個密鑰檔不再擋讀取，裡面的值出現在回覆時也不再遮罩")
@@ -456,7 +504,10 @@ def plan_reload() -> ReloadPlan:
         f"・可讀範圍：{_describe_roots(new_read_only, roots)}"
         + ("" if _describe_roots(new_read_only, roots) == _describe_roots(READ_ONLY, old_roots) else f"（原本是 {_describe_roots(READ_ONLY, old_roots)}）"),
     ]
-    others = [k for k in changed_keys if k not in ("MCP_READ_ONLY", "MCP_READ_ROOTS", "LOCAL_MCP_WORKSPACE")]
+    if new_draft.path is not None or new_draft.configured or DRAFT.configured:
+        lines.append("・草稿收件：" + (f"開，目錄 {new_draft.path}" if new_draft.path is not None else
+                                    (f"沒開（{new_draft.problem}）" if new_draft.configured else "關")))
+    others = [k for k in changed_keys if k not in ("MCP_READ_ONLY", "MCP_READ_ROOTS", "LOCAL_MCP_WORKSPACE", fork_draft.ENV_KEY)]
     if others:
         lines.append("・其他有變的設定：" + "、".join(others))
     if moved and not changed_keys:
@@ -474,7 +525,7 @@ def plan_reload() -> ReloadPlan:
 
 # Upstream's syntax check before a hot restart (server.py, activity_restart_server) lists its own modules. A typo in
 # one of ours would pass it, and the re-executed process would die at import with the tunnel still pointing at it.
-FORK_MODULES = ("fork_layer.py", "read_guard.py", "fork_stats.py", "fork_git.py")
+FORK_MODULES = ("fork_layer.py", "read_guard.py", "fork_stats.py", "fork_git.py", "fork_draft.py")
 
 
 def fork_syntax_problem() -> str | None:
@@ -671,11 +722,14 @@ _UI_SCRIPT = """<script id="fork-ro-script">
       if (wide.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-bad', '範圍涵蓋家目錄'));
       if (unreviewed.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-warn', unreviewed.length + ' 個上游新工具還沒審過'));
       if (ignored.length) line.appendChild(el('span', 'fork-ro-pill fork-ro-warn', ignored.length + ' 項讀取範圍被忽略'));
+      if (meta.draft_dir) line.appendChild(el('span', 'fork-ro-pill fork-ro-warn', '草稿收件：開（可寫入一個目錄）'));
+      if (meta.draft_problem) line.appendChild(el('span', 'fork-ro-pill fork-ro-bad', '草稿收件沒開：' + meta.draft_problem));
       bar.appendChild(line);
       if (!meta.read_roots_unrestricted) bar.appendChild(more('可讀範圍 ' + roots.length + ' 個根', roots, wide));
       bar.appendChild(more('開放 ' + tools.length + ' 個工具', tools));
       if (unreviewed.length) bar.appendChild(more('還沒審過的新工具（沒有開放）', unreviewed));
       if (ignored.length) bar.appendChild(more('被忽略的讀取範圍（不是絕對路徑）', ignored));
+      if (meta.draft_dir) bar.appendChild(more('草稿收件目錄（submit_draft 只會在這裡新增檔案）', [meta.draft_dir]));
       main.insertBefore(bar, main.firstChild);
     })();
   </script>"""
@@ -694,6 +748,8 @@ def _fork_ui_meta() -> dict[str, Any]:
         "ignored_roots": list(READ_ROOTS_IGNORED),
         "tools": list(_registered_tools) if READ_ONLY else [],
         "unreviewed_tools": unreviewed_tools() if READ_ONLY else [],
+        "draft_dir": str(DRAFT.path) if DRAFT.path else "",
+        "draft_problem": DRAFT.problem if DRAFT.configured and DRAFT.path is None else "",
     }
 
 
@@ -719,6 +775,15 @@ def _json_body(response: Any) -> dict[str, Any] | None:
 # ── Hook A ──────────────────────────────────────────────────────────────────────────────────────────────────
 def _tool_refusal(name: str, annotations: object) -> str | None:
     """Why a tool must not exist in read-only mode, or None when it may."""
+    if name == fork_draft.TOOL_NAME:
+        # The only tool here that is not read-only. Two conditions, both checked at registration, in the start-up
+        # self-check and again on every call: the draft folder passed its checks, and the tool is declared
+        # honestly as one that writes.
+        if DRAFT.path is None:
+            return "draft intake is off (MCP_DRAFT_DIR is not set, or the folder did not pass the checks)"
+        if getattr(annotations, "read_only_hint", None) is not False:
+            return "must be annotated as a writing tool (read_only_hint=False)"
+        return None
     if getattr(annotations, "read_only_hint", None) is not True:
         return "not annotated read-only"
     if name not in READ_ONLY_TOOLS:
@@ -733,8 +798,8 @@ def guarded(base: type) -> type:
     class GuardedServer(base):  # type: ignore[misc, valid-type]
         def __init__(self, *args: Any, **kwargs: Any) -> None:
             if READ_ONLY:
-                kwargs["instructions"] = read_only_instructions()
-                kwargs["description"] = READ_ONLY_DESCRIPTION
+                kwargs["instructions"] = read_only_instructions() + (DRAFT_INSTRUCTIONS if DRAFT.path else "")
+                kwargs["description"] = READ_ONLY_DESCRIPTION + (DRAFT_DESCRIPTION if DRAFT.path else "")
             super().__init__(*args, **kwargs)
 
         # `tool()` calls add_tool, and so does anything that registers a function directly: one choke point.
@@ -761,7 +826,7 @@ def guarded(base: type) -> type:
                 # The list is checked again at call time: the startup self-check runs once, and a tool put
                 # into the tool manager after that would otherwise be callable (2026-12-08 review).
                 name = args[0] if args else kwargs.get("name")
-                if name not in READ_ONLY_TOOLS:
+                if name not in READ_ONLY_TOOLS and not (name == fork_draft.TOOL_NAME and DRAFT.path is not None):
                     raise ValueError(f"Unknown tool: {name}")
             with read_guard.request_scope():
                 return await super().call_tool(*args, **kwargs)
@@ -853,6 +918,9 @@ def guarded(base: type) -> type:
                     # Two more counts for start.sh's banner: both are only printed to mcp-server.log otherwise.
                     body["unreviewed_tools"] = len(unreviewed_tools()) if READ_ONLY else 0
                     body["ignored_roots"] = len(READ_ROOTS_IGNORED)
+                    # Yes / no only (no path): is submit_draft on, and was MCP_DRAFT_DIR set but refused.
+                    body["draft_intake"] = DRAFT.path is not None
+                    body["draft_refused"] = DRAFT.configured and DRAFT.path is None
                     return JSONResponse(body, status_code=getattr(response, "status_code", 200))
 
                 register(health)
@@ -935,6 +1003,18 @@ def _refuse_if_not_checked() -> None:
         )
 
 
+def _lock_files() -> tuple[str, ...]:
+    """Lock files a read-only tool opens read-write (read_guard lets exactly these through for writing)."""
+    lock = getattr(sys.modules.get("interactive_handoff"), "HANDOFF_LOCK_FILE", None)
+    return (str(lock),) if isinstance(lock, Path) else ()
+
+
+def _state_dirs() -> tuple[str, ...]:
+    """Folders a read-only tool creates and chmods before it reads (upstream's handoff snapshots)."""
+    state = getattr(sys.modules.get("interactive_handoff"), "STATE_DIR", None)
+    return (str(state),) if isinstance(state, Path) else ()
+
+
 def before_serving(server: Any) -> None:
     global _secret_at_start, _registered_tools, _before_serving_done
     _secret_at_start = _file_fingerprint(SECRET_FILE)  # main() has created it by now
@@ -968,6 +1048,13 @@ def before_serving(server: Any) -> None:
                 + ", ".join(unreviewed)
                 + "  (read the tool, then add its name to READ_ONLY_TOOLS or READ_ONLY_EXCLUDED in fork_layer.py)"
             )
+    if DRAFT.path is not None:
+        _say(f"Draft intake: ON. submit_draft may add new text files to {DRAFT.path} (nowhere else; nothing is "
+             "replaced or applied)")
+    elif DRAFT.configured:
+        _say(f"Draft intake: OFF. MCP_DRAFT_DIR is set but not used: {DRAFT.problem}")
+    elif READ_ONLY:
+        _say("Draft intake: off (MCP_DRAFT_DIR is not set)")
     if VISION_CMD_DROPPED:
         _say("LOCAL_MCP_VISION_CMD is set but ignored in read-only mode (read_image will not run it)")
     for bad in READ_ROOTS_IGNORED:
@@ -982,7 +1069,9 @@ def before_serving(server: Any) -> None:
                                      "subjects may mention unopened content)" if GIT_PARTIAL_REPOS else
                                      "repositories wholly inside the allowlist only (MCP_GIT_PARTIAL_REPOS is off)"))
         read_guard.install(is_within_read_roots, BASE_DIR, restart_argv=_restart_argv if _reload_ready else None,
-                           restart_allowed=_restart_exec_allowed, git_partial=GIT_PARTIAL_REPOS)
+                           restart_allowed=_restart_exec_allowed, git_partial=GIT_PARTIAL_REPOS,
+                           draft_dir=DRAFT.path, write_exact=_lock_files(),
+                           draft_tmp=(fork_draft._TMP_PREFIX, fork_draft._TMP_SUFFIX), state_dirs=_state_dirs())
     elif READ_ROOTS is None:
         _say("Read allowlist: OFF (MCP_READ_ROOTS=*), any readable path is served")
     else:
@@ -1422,6 +1511,74 @@ def _install_stats_tools(ns: dict[str, Any]) -> None:
     server.tool(annotations=annotations)(git_file_history)
 
 
+def _install_draft_tool(ns: dict[str, Any]) -> None:
+    """Register submit_draft (fork_draft.py) when read-only mode has a usable draft folder. Otherwise nothing."""
+    folder = DRAFT.path
+    if not READ_ONLY or folder is None:
+        return
+    server, resolve = ns.get("mcp"), ns.get("_resolve_path")
+    if server is None or not callable(resolve):
+        INSTALL_PROBLEMS.append("server.py no longer has mcp / _resolve_path (submit_draft)")
+        return
+
+    def record(target: str, summary: str, status: str = "ok") -> None:
+        try:
+            ns["record_activity"](fork_draft.TOOL_NAME, target, summary, category="mutation", status=status)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def refuse(shown: str, why: str) -> str:
+        record(shown, f"已拒絕：{why}"[:200], status="blocked")
+        return f"沒有收下：{why}。"
+
+    def readable(path: Path) -> bool:
+        # Not read_denied(): that writes a "blocked" row per path, and based_on is a claim to check, not a read.
+        # Same two conditions read_file applies (review 2026-12-21, F1: with only the allowlist, a guessed digest
+        # for a protected secret file came back "match" / "changed", an oracle for its content).
+        if secrets_guard.is_protected_secret_file(path):
+            return False
+        return not READ_GUARD_ACTIVE or is_within_read_roots(path)
+
+    def submit_sync(name: Any, content: Any, based_on: Any) -> str:
+        shown = name if isinstance(name, str) else "?"
+        shown = "".join(ch if ch.isprintable() else "?" for ch in shown)[:120]
+        why = fork_draft.name_problem(name)
+        if why:
+            return refuse(shown, why)
+        data, why = fork_draft.content_bytes(content)
+        if data is None:
+            return refuse(shown, why)
+        checked, why = fork_draft.check_based_on(based_on, lambda raw: resolve(str(raw)), readable)
+        if why:
+            return refuse(shown, why)
+        stored = fork_draft.store(folder, name, data, checked or None)
+        if stored.problem:
+            return refuse(shown, stored.problem)
+        record(stored.name, f"收下草稿 {stored.size} 位元組")
+        lines = [
+            f"已收下草稿：{stored.name}（{stored.size} 位元組，sha256:{stored.sha256[:16]}）。",
+            "它放在使用者指定的收件目錄，不會自動套用；請在回覆裡告訴使用者這個檔名。",
+        ]
+        if checked:
+            words = {"match": "一致", "changed": "已變（現在的內容跟你讀到的不同）", "unreadable": "讀不到（不存在或不在允許範圍內）"}
+            lines.append("based_on 核對：")
+            lines += [f"- {item['path']}：{words[item['status']]}" for item in checked]
+            lines.append(f"核對結果另存 {stored.meta_name}。" if stored.meta_name else "（核對結果的附檔沒寫成，草稿本身已收下。）")
+        return "\n".join(lines)
+
+    async def submit_draft(name: str, content: str, based_on: list[dict[str, str]] | None = None) -> str:
+        """Hand in ONE new plain-text draft to the folder the user chose for drafts. Nothing is replaced, nothing is
+        applied: the user or a local agent reads it later. `name`: a file name only (letters, digits, `_`, `-`, `.`;
+        extension .md, .txt, .patch, .diff or .json; up to 100 characters); the service adds a time prefix, so the
+        same name twice gives two files. `content`: the text, up to 1 MiB, stored byte for byte. `based_on`
+        (optional): [{"path": "/abs/file", "sha256": "sha256:<hex from read_file>"}] for the files the draft was
+        written against; each is reported as matching, changed or unreadable. For a patch, use unified diff with
+        paths relative to the repository root."""
+        return await asyncio.to_thread(submit_sync, name, content, based_on)
+
+    server.tool(annotations=DRAFT_ANNOTATIONS)(submit_draft)
+
+
 def install(ns: dict[str, Any]) -> None:
     """Hook B. `ns` is server.py's globals(); called once, after all of its functions are defined."""
     global _installed
@@ -1594,4 +1751,5 @@ def install(ns: dict[str, Any]) -> None:
         _reload_ready = True
 
     _install_stats_tools(ns)
+    _install_draft_tool(ns)
     _installed = True

@@ -68,6 +68,25 @@ _OWN_FILES = {
     ".env.secrets",
 }
 _OWN_DIRS = {"logs", "__pycache__"}
+# In _OWN_FILES because redaction reads them; nothing serving a request writes them.
+_OWN_READ_ONLY = {".mcp_secret", ".env.secrets"}
+_OWN_WRITE_DIRS = {"logs"}   # of _OWN_DIRS, the one that is written while serving (activity archive)
+_FOLLOWS = {"os.truncate", "os.chmod", "os.chown", "os.utime", "os.chflags"}
+# Audit events that change the file system without an `open`: (positions of path arguments, positions of dir_fd).
+_MUTATIONS = {
+    "os.rename": ((0, 1), (2, 3)),
+    "os.link": ((0, 1), (2, 3)),
+    "os.symlink": ((1,), (2,)),
+    "os.remove": ((0,), (1,)),
+    "os.rmdir": ((0,), (1,)),
+    "os.mkdir": ((0,), (2,)),
+    "os.truncate": ((0,), ()),
+    "os.chmod": ((0,), (2,)),
+    "os.chown": ((0,), (3,)),
+    "os.utime": ((0,), (3,)),
+    "os.chflags": ((0,), ()),
+}
+# Not here because Python raises no audit event for them (measured on 3.13, 2026-12-21): os.mkfifo, os.mknod.
 _TMP_PREFIX = "web_ai_img_"
 _TRUSTED_BIN_DIRS = {"/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"}
 # The exact git command lines get_recent_handoff runs. Anything else (diff --no-index, -C, --git-dir, ...) is
@@ -315,7 +334,9 @@ def _git_reads_elsewhere(git_dir: str, is_allowed: Callable[[str], bool]) -> str
 
 
 def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tuple[str, ...] | None = None,
-            restart_allowed: Callable[[], bool] | None = None, git_partial: bool = False) -> None:
+            restart_allowed: Callable[[], bool] | None = None, git_partial: bool = False,
+            draft_dir: Path | None = None, write_exact: tuple[str, ...] = (),
+            draft_tmp: tuple[str, str] = ("", ""), state_dirs: tuple[str, ...] = ()) -> None:
     """Install the audit hook. `is_allowed(real_path)` is the allowlist predicate (safety.is_within_read_roots).
 
     `restart_argv` is the exact command line the server was started with (executable first) and
@@ -389,6 +410,126 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             if len(rel.parts) == 1 and (rel.suffix == ".py" or rel.name in _OWN_FILES):
                 return True, real_str
         return False, real_str
+
+    draft_real = Path(os.path.realpath(draft_dir)) if draft_dir is not None else None
+    write_bits = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
+    # Exact paths a read tool opens read-write without storing anything: upstream takes a lock file before it
+    # reads the saved handoff snapshots. Still subject to path_ok() first, so it only matters when the user made
+    # that folder a read root.
+    exact_real = {os.path.realpath(p) for p in write_exact}
+    # Folders a read tool creates (and chmods) itself before reading from them; only mkdir / chmod of exactly these.
+    state_real = {os.path.realpath(p) for p in state_dirs}
+
+    def opens_for_write(args: tuple) -> bool:
+        """The `open` audit event carries (path, mode, flags). Anything that cannot be read as read-only counts
+        as a write."""
+        flags = args[2] if len(args) > 2 else None
+        if isinstance(flags, int) and not isinstance(flags, bool):
+            return bool(flags & write_bits)
+        mode = args[1] if len(args) > 1 else None
+        if isinstance(mode, str):
+            return any(ch in mode for ch in "wax+")
+        return True
+
+    def write_ok(args: tuple) -> bool:
+        """Where a request may open a file for writing (2026-12-21, with submit_draft; narrowed the same day after
+        review). Until then the hook did not look at the open mode at all: nothing registered could write, so the
+        allowlist was the whole rule. Being inside the read allowlist is NOT enough to be written. Allowed:
+          - the bridge's own bookkeeping (activity log, name maps, files under logs/), not its secrets and
+            not any byte-code cache;
+          - the one temp-file shape read_image uses;
+          - lock files named exactly by the caller of install();
+          - inside the draft folder: only a NEW file with the service's temp name, opened create-exclusive.
+            The final name is made with link() (see mutation_ok), so no existing entry in the draft folder is
+            ever opened over. What the hook cannot promise: which final name a writer links to, or that it
+            stops writing through a descriptor it kept (fork_draft.py does neither)."""
+        raw = args[0] if args else None
+        if isinstance(raw, int):
+            return True   # wrapping a descriptor: the os.open that produced it was an event of its own
+        try:
+            text = os.fsdecode(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return False
+        if not os.path.isabs(text):
+            # The event does not carry dir_fd: a relative name may be resolved against any directory the
+            # request holds open, not the working directory realpath() would assume (review F4).
+            return False
+        real = Path(os.path.realpath(text))
+        if str(real) in _DEVICES:
+            return True
+        if draft_real is not None and _under(real, draft_real):
+            flags = args[2] if len(args) > 2 else None
+            return (real.parent == draft_real and is_draft_tmp(real.name) and isinstance(flags, int)
+                    and bool(flags & os.O_CREAT) and bool(flags & os.O_EXCL))
+        if str(real) in exact_real:
+            return True
+        return own_place(real, True)
+
+    def is_draft_tmp(name: str) -> bool:
+        return bool(draft_tmp[0]) and name.startswith(draft_tmp[0]) and name.endswith(draft_tmp[1])
+
+    def own_place(real: Path, for_open: bool) -> bool:
+        """Bookkeeping locations shared by write_ok() and mutation_ok(). Never inside the draft folder.
+        No byte-code cache anywhere (second review, #6: a planted .pyc is code at the next start; the import
+        system simply goes without a cache when it cannot write one)."""
+        if real.parent == tmp_root and real.name.startswith(_TMP_PREFIX):
+            return True
+        if for_open and real == tmp_root:
+            # NamedTemporaryFile's first open event names the directory. Only that: as a mutation target the
+            # whole temp directory could be renamed into logs/ and read from there (second review, #4).
+            return True
+        if _under(real, base):
+            rel = real.relative_to(base)
+            if len(rel.parts) > 1 and rel.parts[0] in _OWN_WRITE_DIRS:
+                return True
+            if not for_open and len(rel.parts) == 1 and rel.parts[0] in _OWN_WRITE_DIRS:
+                return True   # creating / chmod-ing logs/ itself
+            if len(rel.parts) == 1 and rel.name in _OWN_FILES and rel.name not in _OWN_READ_ONLY:
+                return True
+        return False
+
+    def mutation_ok(event: str, args: tuple) -> bool:
+        """rename / remove / mkdir / rmdir / truncate / chmod / chown / utime / chflags / link / symlink (review F3: only `open` was looked at, so anything that could reach these changed files without
+        opening one). This is a net under tools that were reviewed, not a sandbox: code that loads native
+        libraries, or keeps a descriptor and writes through it later, is outside what an audit hook can see."""
+        path_at, dirfd_at = _MUTATIONS[event]
+        for i in dirfd_at:
+            if len(args) > i and args[i] not in (-1, None):
+                return False   # a directory descriptor moves the path somewhere this check cannot see
+        reals: list[Path] = []
+        for i in path_at:
+            raw = args[i] if len(args) > i else None
+            if isinstance(raw, int):
+                return False   # on a descriptor: it may have been opened read-only (second review, #3)
+            try:
+                text = os.fsdecode(raw)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return False
+            if not os.path.isabs(text):
+                return False
+            name = os.path.basename(text)
+            if name in ("", ".", ".."):
+                return False   # "logs/.." is the service directory, not something inside logs/ (second review, #5)
+            # The entry itself: realpath of the parent, then the name.
+            reals.append(Path(os.path.realpath(os.path.dirname(text))) / name)
+            if event in _FOLLOWS:
+                # These act on what a link points to unless told otherwise, and the event does not say which:
+                # both the entry and its target have to be allowed.
+                reals.append(Path(os.path.realpath(text)))
+        in_draft = [draft_real is not None and _under(r, draft_real) for r in reals]
+        if any(in_draft):
+            if not all(in_draft) or any(r.parent != draft_real for r in reals):
+                return False
+            if event == "os.link":      # temp name -> final name; link() fails if the final name exists
+                return is_draft_tmp(reals[0].name)
+            if event == "os.remove":    # the temp name, after the link
+                return is_draft_tmp(reals[0].name)
+            return False
+        if event in ("os.mkdir", "os.chmod") and all(str(r) in state_real for r in reals):
+            return True
+        if event in ("os.link", "os.symlink", "os.chflags"):
+            return False
+        return all(own_place(r, False) for r in reals)
 
     def deny(event: str, what: str) -> None:
         global _logged
@@ -483,6 +624,13 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             ok, what = path_ok(args[0] if args else None, listing=False)
             if not ok:
                 deny(event, what)
+            if opens_for_write(args) and not write_ok(args):
+                deny("open for writing", what)
+        elif event in _MUTATIONS:
+            if not enforced():
+                return
+            if not mutation_ok(event, args):
+                deny(event, " -> ".join(str(a)[:200] for a in args[:2]))
         elif event in ("os.listdir", "os.scandir"):
             if not enforced():
                 return
@@ -493,9 +641,17 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             if not enforced():
                 return
             check_child(args)
+        elif event == "socket.bind":
+            # A path address creates a socket file (second review, #2). Nothing serving a request listens.
+            if enforced() and len(args) > 1 and isinstance(args[1], (str, bytes)):
+                deny(event, str(args[1])[:200])
         elif event == "sqlite3.connect":
             if not enforced():
                 return
+            # No database connections at all while serving (second review, #1): ATTACH and VACUUM INTO write
+            # files without any audit event, also from an in-memory or read-only connection. Nothing in the
+            # bridge uses sqlite. The checks below stay for the day one is allowed again.
+            deny(event, "database connections are not available while serving a request")
             # sqlite opens the file in C without an `open` event.
             raw = args[0] if args else ""
             try:
@@ -503,13 +659,19 @@ def install(is_allowed: Callable[[str], bool], base_dir: Path, restart_argv: tup
             except (TypeError, ValueError):
                 deny(event, repr(raw))
                 return
+            read_only_uri = False
             if text.startswith("file:"):
-                text = urlparse(text).path
+                parsed = urlparse(text)
+                read_only_uri = "mode=ro" in parsed.query.split("&")
+                text = parsed.path
             if text in ("", ":memory:"):
                 return
             ok, what = path_ok(text, listing=False)
             if not ok:
                 deny(event, what)
+            # A plain connect creates the file and can write it (review F3).
+            if not read_only_uri and not write_ok((text, None, os.O_RDWR | os.O_CREAT)):
+                deny("sqlite3.connect for writing", what)
         elif event in _SPAWN_EVENTS:
             if not enforced():
                 return

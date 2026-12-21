@@ -582,7 +582,7 @@ GUARD_WANT = {
     "子行程 git 帶著 GIT_CONFIG_COUNT": "denied",
     "子行程 sips 讀根內的圖": "ok", "子行程 sips 讀根外的圖": "denied",
     "os.system": "denied", "暫存檔 讀圖用的前綴": "ok", "暫存檔 別的前綴": "denied", "open 暫存目錄裡別人的檔": "denied",
-    "sqlite 根外的檔": "denied", "sqlite 記憶體資料庫": "ok",
+    "sqlite 根外的檔": "denied", "sqlite 記憶體資料庫": "denied",
     "主執行緒、請求範圍外 open 根外": "ok", "主執行緒、請求範圍內 open 根外": "denied",
     "主執行緒、請求範圍內 起子行程": "denied", "離開請求範圍後 open 根外": "ok",
 }
