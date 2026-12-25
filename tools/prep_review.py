@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """prep_review.py — 把提示檔交給網頁 AI 之前，先確認它要讀的都讀得到、不該讀的讀不到、執行中的服務用的是同一份設定。
 寫入：check／batch 不寫任何檔、不改 .env、不重啟服務；只讀 .env、提示檔、被點名的檔，與本機服務的 /health、/activity/events。
-      mask 只寫 --out 指定的目錄底下（遮罩副本），不動來源檔。
+      mask 只寫 --out 指定的目錄底下（遮罩副本），不動來源檔。scope 預設也不寫，帶 --apply 才改 .env 的兩行。
 
 用法（在這個 repo 用自己的 .venv 跑）：
     .venv/bin/python tools/prep_review.py check <提示檔> [--deny <路徑>]…      送出前的檢查
     .venv/bin/python tools/prep_review.py batch <檔或目錄>… [--from <清單檔>]   產生分批好的讀檔清單
     .venv/bin/python tools/prep_review.py mask --out <目錄> <來源>[=<輸出>]…   附件的遮罩副本（判準在 tools/review_mask.py）
+    .venv/bin/python tools/prep_review.py scope [--workspace <目錄>] [--add <路徑>]… [--remove <路徑>]… [--apply]
+                                                                               看／改網頁 AI 讀得到的範圍（tools/env_scope.py）
 
 為什麼有這支：2026-12-09 一輪審查的第一回合，提示檔點名的檔全部被擋——.env 已經改好，但執行中的服務還沒重啟。
 改 .env、寫提示檔、按重啟是三件分開做的事，這支在送出前把三件對一次。
@@ -464,7 +466,70 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("items", nargs="*", metavar="<來源>[=<輸出>]", help="要遮的檔；=後面是輸出目錄底下的相對路徑")
     p.add_argument("--out", required=True, metavar="<目錄>", help="遮罩副本寫到這裡（不存在就建）")
     p.add_argument("--from", dest="from_file", metavar="<清單檔>", help="一行「來源<TAB>輸出相對路徑」的清單檔")
+
+    p = sub.add_parser("scope", allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+                       help="看／改網頁 AI 讀得到的範圍（預設只印，--apply 才寫 .env）",
+                       description="""scope — 看或改 .env 裡決定讀取範圍的兩行（LOCAL_MCP_WORKSPACE、MCP_READ_ROOTS）。
+寫入：預設不寫，印現在的範圍與會怎麼變；帶 --apply 才改 .env，而且只動那兩行，其他行逐位元組不變、權限維持 600。
+
+不給任何參數：只印現在的範圍。其他設定的名稱與值一律不印。
+會擋的（一個位元組都不寫）：路徑不存在、不是絕對路徑、帶冒號；範圍涵蓋家目錄、放金鑰的目錄、服務自己的設定與密鑰；
+收件目錄（MCP_DRAFT_DIR）掉出範圍；要拿掉的不在清單裡。
+改完服務不會自己套用：請使用者在監控頁按「重启服务」，再用 check 對一次。
+
+結束碼：0 印完或寫好；1 檢查沒過（沒寫）；2 參數或 .env 有問題（沒寫）。""")
+    p.add_argument("--workspace", metavar="<目錄>", help="換工作區（工作區整個都讀得到）")
+    p.add_argument("--root", action="append", default=[], metavar="<路徑>", help="讀取根整組換成給的這些（可給多次）")
+    p.add_argument("--add", action="append", default=[], metavar="<路徑>", help="加一個讀取根：目錄或單一檔案（可給多次）")
+    p.add_argument("--remove", action="append", default=[], metavar="<路徑>", help="拿掉一個讀取根（可給多次）")
+    p.add_argument("--apply", action="store_true", help="真的寫進 .env")
+    p.add_argument("--env", metavar="<.env>", help="設定檔（預設這個 repo 的 .env）")
     return ap
+
+
+def cmd_scope(args: argparse.Namespace) -> int:
+    import env_scope
+
+    env_path = Path(os.path.expanduser(args.env)) if args.env else REPO / ".env"
+    try:
+        plan = env_scope.build(env_path, ALWAYS_DENY, args.workspace, args.root, args.add, args.remove)
+        print(f"現在（{env_path}，權限 {env_path.stat().st_mode & 0o777:o}）")
+        print(f"    工作區：{plan.old_workspace or '（沒設）'}")
+        print(f"    讀取根 {len(plan.old_roots)} 個：")
+        for path in plan.old_roots:
+            print(f"      {path}")
+        asked = args.workspace is not None or args.root or args.add or args.remove
+        if not asked:
+            return 0
+        print("\n改成")
+        print(f"    工作區：{plan.new_workspace}" + ("（沒變）" if plan.new_workspace == plan.old_workspace else ""))
+        for path in plan.new_roots:
+            if path not in plan.old_roots:
+                print(f"    + {path}")
+        for path in plan.old_roots:
+            if path not in plan.new_roots:
+                print(f"    - {path}")
+        print(f"    讀取根共 {len(plan.new_roots)} 個")
+        for note in plan.notes:
+            print(f"    ⚠ {note}")
+        if plan.problems:
+            print()
+            for problem in plan.problems:
+                print(f"    ✗ {problem}")
+            print(f"\n結果：{len(plan.problems)} 項不通過，沒有寫。")
+            return 1
+        if not args.apply:
+            print("\n結果：檢查都過，還沒寫。確定要改就加 --apply。" if plan.changed else "\n結果：跟現在一樣，沒有要改的。")
+            return 0
+        old_mode = env_scope.write(env_path, plan)
+        lines = len(plan.new_raw.split(b"\n"))
+        print(f"\n結果：寫好了。只動工作區與讀取根那兩行（全檔 {lines} 行），權限 600"
+              + ("" if old_mode == env_scope.MODE else f"（原本是 {old_mode:o}，已收緊）") + "。")
+        print("服務還沒套用：請使用者在監控頁按「重启服务」，之後用 check 對一次。")
+        return 0
+    except env_scope.ScopeError as exc:
+        _err(str(exc))
+        return 2
 
 
 def cmd_mask(args: argparse.Namespace) -> int:
@@ -524,6 +589,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_check(args)
     if args.cmd == "mask":
         return cmd_mask(args)
+    if args.cmd == "scope":
+        return cmd_scope(args)
     return cmd_batch(args)
 
 

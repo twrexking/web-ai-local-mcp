@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/prep_review.py：送出提示檔之前的檢查（check）與分批清單（batch）。
+"""tools/prep_review.py：送出提示檔之前的檢查（check）、分批清單（batch）、改讀取範圍（scope）。
 
 全部在系統暫存目錄裡造：一份 .env、工作區、另一個根、範圍外的目錄、提示檔；「執行中的服務」是這支自己起的假服務
 （只回 /health 與 /activity/events），所以不碰這個 repo 的 .env、不連真的服務。判準本身（.env 怎麼解析、路徑在不在範圍內）
@@ -7,7 +7,8 @@
 
 驗得到：提示檔的路徑怎麼抽；五段檢查各自會紅；服務與設定不一致（數目不同、數目相同但內容不同、模式不同、不限範圍、沒在跑）；
         經過指到外面的符號連結目錄要點名，系統別名式的連結（/tmp → /private/tmp 那種）不算；可寫模式不照設定的根判範圍；
-        分批清單的每一批守不守上限（用跟工具不同的寫法重算）。
+        分批清單的每一批守不守上限（用跟工具不同的寫法重算）；
+        scope 不帶 --apply 不寫、寫了只有那兩行變、其他行逐位元組相同、權限是 600、不該放寬的範圍各自會擋。
 驗不到：真的服務在 P1 之後回的 fork 欄位長相（這裡照 fork_layer._fork_ui_meta 的鍵名造）。
 
 寫入：只在系統暫存目錄，跑完刪掉。
@@ -368,7 +369,8 @@ def batches(root: Path) -> None:
           "大檔：程式檔與 Markdown 先看大綱，其他格式先搜尋", "\n".join(big.values()))
     # 清單會原樣貼進提示檔給網頁 AI：裡面點名的工具都要是唯讀模式現在真的有的（上游 v2.0 把 batch_read_files／get_file_outline
     # 併進 read_file 之後，這支照舊印舊名字，2026-12-11 才發現）。名單從 fork_layer.py 的原始碼取，不 import（import 有副作用）。
-    named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", out)) - {"start_line", "end_line"}
+    # 先拿掉暫存目錄的路徑：mkdtemp 的隨機名字有底線，偶爾長得像工具名（2026-12-25 抽到 wwy_wuif 紅過一次）
+    named = set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", out.replace(str(root), ""))) - {"start_line", "end_line"}
     check(bool(named) and named <= read_only_tools(), "清單點名的工具都在唯讀名單裡（上游改名時這格會紅）",
           f"不在名單：{sorted(named - read_only_tools())}")
     check("要分段" in big.get(str(dump.resolve()), "") and "可以整份" in big.get(str(code.resolve()), ""), "大檔：估計超過 64 KB 的註明要分段，沒超過的可以整份讀",
@@ -402,15 +404,134 @@ def batches(root: Path) -> None:
     check(rc == 2, "沒有給任何輸入：exit 2", out[:200])
 
 
+def scopes(root: Path) -> None:
+    """scope：設定檔裡放一行「不該印出來」的值、註解、空行、CRLF 行，改完拿原檔逐行比。"""
+    home, bridge, ws, box, other, more = (root / f"s-{n}" for n in ("home", "bridge", "ws", "box", "other", "more"))
+    drafts = box / "_drafts"
+    for d in (home / ".ssh", bridge, ws, drafts, other, more):
+        d.mkdir(parents=True, exist_ok=True)
+    env_file = bridge / ".env"
+    single = other / "one.md"
+    single.write_text("x", encoding="utf-8")
+    body = ("# 說明：第一行是註解\n\nMCP_PORT=8765\r\n"
+            f"LOCAL_MCP_WORKSPACE={ws}\n#MCP_READ_ROOTS=/old/example\nMCP_READ_ROOTS={box}:{single}\n"
+            f"MCP_API_KEY='SHOULD-NOT-BE-PRINTED = x'\nMCP_DRAFT_DIR={drafts}\n# 最後一行沒有換行").encode()
+
+    def reset(raw: bytes = body, mode: int = 0o600) -> None:
+        if env_file.is_symlink() or env_file.exists():
+            env_file.unlink()
+        env_file.write_bytes(raw)
+        env_file.chmod(mode)
+
+    def state() -> tuple[bytes, int]:
+        return env_file.read_bytes(), env_file.stat().st_mode & 0o777
+
+    def scope(*args: str) -> tuple[int, str]:
+        return run(home, "scope", "--env", str(env_file), *args)
+
+    def refused(label: str, args: list[str], needle: str, raw: bytes = body, code: int = 1) -> None:
+        reset(raw)
+        before = state()
+        rc, out = scope(*args, "--apply")
+        check(rc == code and needle in out and state() == before, f"擋下、設定檔一個位元組都沒變：{label}", f"rc={rc} {out[-400:]}")
+
+    reset()
+    rc, out = scope()
+    check(rc == 0 and str(ws) in out and str(box) in out and str(single) in out and state() == (body, 0o600), "不給參數：只印現在的工作區與讀取根", out)
+    check("SHOULD-NOT-BE-PRINTED" not in out and "MCP_API_KEY" not in out, "其他設定的值與名稱都不印", out)
+    rc, out = scope("--add", str(more))
+    check(rc == 0 and "還沒寫" in out and str(more) in out and state() == (body, 0o600), "沒帶 --apply：印差別、不寫", out)
+
+    rc, out = scope("--workspace", str(other), "--add", str(more), "--remove", str(single), "--apply")
+    raw, mode = state()
+    old, new = body.split(b"\n"), raw.split(b"\n")
+    changed = [i for i, (a, b) in enumerate(zip(old, new)) if a != b]
+    check(rc == 0 and len(old) == len(new) and changed == [3, 5], "--apply：只有工作區與讀取根那兩行變，其他行逐位元組相同（含 CRLF、註解、結尾沒有換行）", f"rc={rc} {changed} {out[-300:]}")
+    check(new[3] == f"LOCAL_MCP_WORKSPACE={other}".encode() and new[5] == f"MCP_READ_ROOTS={box}:{more}".encode(), "--apply：兩行的內容是加減之後的結果、順序保留", str(new[3:6]))
+    check(mode == 0o600 and not [p for p in bridge.iterdir() if p.name != ".env"], "--apply：權限還是 600、沒有留下暫存檔", str(sorted(p.name for p in bridge.iterdir())))
+    check("SHOULD-NOT-BE-PRINTED" not in out, "--apply 的輸出也不印其他設定的值", out)
+
+    reset(mode=0o644)
+    rc, out = scope("--add", str(more), "--apply")
+    check(rc == 0 and state()[1] == 0o600 and "644" in out, "原本權限是 644：寫完變 600，並講出來", out[-300:])
+    reset()
+    rc, out = scope("--root", str(box), "--root", str(more), "--apply")
+    check(rc == 0 and f"MCP_READ_ROOTS={box}:{more}\n".encode() in state()[0], "--root：整組換掉", out[-300:])
+    reset()
+    rc, out = scope("--add", str(box) + "/", "--apply")
+    check(rc == 0 and state() == (body, 0o600) and "已經有" in out, "加一個已經有的（多一條斜線）：不重複加、內容不變", out[-300:])
+    reset(b"MCP_PORT=1\n" + f"LOCAL_MCP_WORKSPACE={ws}\n".encode())
+    rc, out = scope("--add", str(more), "--apply")
+    check(rc == 0 and state()[0] == b"MCP_PORT=1\n" + f"LOCAL_MCP_WORKSPACE={ws}\nMCP_READ_ROOTS={more}\n".encode(), "原本沒有讀取根那一行：加在檔尾", str(state()[0]))
+
+    crlf = body.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+    reset(crlf)
+    rc, out = scope("--workspace", str(other), "--add", str(more), "--apply")
+    check(rc == 0 and state()[0].count(b"\n") == state()[0].count(b"\r\n") == crlf.count(b"\r\n"), "整份是 Windows 行尾：改過的那兩行也保留行尾", str(state()[0])[-200:])
+
+    refused("範圍會涵蓋服務自己的設定與密鑰", ["--add", str(bridge)], "讀得到服務自己的")
+    refused("範圍會涵蓋上一層（連帶涵蓋服務目錄）", ["--workspace", str(root)], "讀得到服務自己的")
+    refused("範圍涵蓋整個家目錄", ["--add", str(home)], "家目錄")
+    refused("範圍指到放金鑰的目錄", ["--add", str(home / ".ssh")], ".ssh")
+    refused("收件目錄掉出範圍", ["--remove", str(box)], "收件目錄")
+    refused("路徑不存在", ["--add", str(root / "nope")], "不存在")
+    refused("相對路徑", ["--add", "some/dir"], "絕對路徑")
+    refused("路徑裡有冒號（清單的分隔）", ["--add", str(more) + ":" + str(other)], "冒號")
+    refused("要拿掉的不在清單裡", ["--remove", str(more)], "不在")
+    refused("工作區是檔案不是目錄", ["--workspace", str(single)], "不是目錄")
+    refused("同一個設定出現兩次", ["--add", str(more)], "2 次", raw=body.replace(b"#MCP_READ_ROOTS=/old/example", b"MCP_READ_ROOTS=/old/example"), code=2)
+    refused("設定檔不是 UTF-8", ["--add", str(more)], "UTF-8", raw=body + b"\xff\xfe", code=2)
+    refused("--root 跟 --add 一起給", ["--root", str(box), "--add", str(more)], "--root", code=2)
+    real = bridge / "real.env"
+    real.write_bytes(body)
+    env_file.unlink()
+    env_file.symlink_to(real)
+    rc, out = scope("--add", str(more), "--apply")
+    check(rc == 2 and "連結" in out and env_file.is_symlink() and real.read_bytes() == body, "設定檔是符號連結：不寫（換名會把連結換成實體檔）", out[-300:])
+    real.unlink()
+
+    # 命令列碰不到的兩格：看過之後、寫之前檔案又被改；寫完讀回來跟預期不同要還原
+    import env_scope
+    env_file.unlink()
+    reset()
+    plan = env_scope.build(env_file, (), add=[str(more)])
+    env_file.write_bytes(body + b"\nMCP_NEW=1")
+    try:
+        env_scope.write(env_file, plan)
+        refused_late = False
+    except env_scope.ScopeError as exc:
+        refused_late = "又被改了" in str(exc)
+    check(refused_late and env_file.read_bytes() == body + b"\nMCP_NEW=1", "看過之後檔案又被改：不寫，不蓋掉別人剛加的那行")
+    reset()
+    plan = env_scope.build(env_file, (), add=[str(more)])
+    real_replace, calls = env_scope._replace, []
+
+    def flaky(path: Path, raw: bytes) -> None:
+        calls.append(raw)
+        real_replace(path, raw + b"garbage" if len(calls) == 1 else raw)
+
+    env_scope._replace = flaky
+    try:
+        env_scope.write(env_file, plan)
+        restored = False
+    except env_scope.ScopeError as exc:
+        restored = "還原" in str(exc)
+    finally:
+        env_scope._replace = real_replace
+    check(restored and state() == (body, 0o600), "寫完讀回來跟預期不同：還原成原本的內容與權限", str(len(calls)))
+
+
 def cli_contract(root: Path) -> None:
     home = root / "home"
     home.mkdir(exist_ok=True)
     rc, out = run(home, "--help")
-    check(rc == 0 and "不寫任何檔" in out and "check" in out and "batch" in out, "--help：第一段寫明不寫檔，列出兩個子命令", out[:300])
+    check(rc == 0 and "不寫任何檔" in out and all(w in out for w in ("check", "batch", "mask", "scope")), "--help：第一段寫明誰會寫檔，列出四個子命令", out[:300])
     rc, out = run(home, "check", "--help")
     check(rc == 0 and "結束碼" in out and "--deny" in out and "分批" not in out.split("結束碼")[0][-200:], "check --help：只印這個子命令的說明", out[:300])
     rc, out = run(home, "batch", "--help")
     check(rc == 0 and "--from" in out and "--deny" not in out, "batch --help：只印這個子命令的說明", out[:300])
+    rc, out = run(home, "scope", "--help")
+    check(rc == 0 and "--apply" in out and "結束碼" in out and "--deny" not in out, "scope --help：只印這個子命令的說明", out[:300])
     rc, out = run(home, "check", "x.md", "--nope")
     check(rc == 2 and "--nope" in out, "不認得的參數：exit 2 並點名", out[-200:])
     rc, out = run(home, "check", "x.md", "--no-liv")
@@ -424,6 +545,7 @@ def main() -> int:
         cli_contract(root)
         checks(root)
         batches(root)
+        scopes(root)
     finally:
         shutil.rmtree(root, ignore_errors=True)
     passed = sum(_results)
